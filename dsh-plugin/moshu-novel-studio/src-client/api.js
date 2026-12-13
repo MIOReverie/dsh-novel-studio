@@ -61,7 +61,7 @@ const bookByScope = Object.create(null);
 let currentScope = '';
 
 /** 与 Host 半 `host/api.js` 的 API_VERSION 必须一致。改接口就同时改两处。 */
-const API_VERSION = 6;
+const API_VERSION = 7;
 
 /** GET /health：只有它是"任何版本的宿主都有"的接口，用来做版本握手。 */
 function getHealth() {
@@ -92,10 +92,11 @@ async function request(path, options) {
   init.headers = Object.assign({ 'Content-Type': 'application/json' }, init.headers || {});
   /* 作品身份：Host 用它挡住"切书后旧请求写进新书"。没有它时 Host 不做校验（向后兼容）。
      书名是中文，HTTP 头只允许 Latin-1，所以必须 URL 编码。 */
-  const bookId = getBookId();
+  const scope = typeof opts.scope === 'string' ? opts.scope : currentScope;
+  const bookId = typeof opts.bookId === 'string' ? opts.bookId : bookByScope[scope];
   if (bookId) init.headers['X-Moshu-Book'] = encodeURIComponent(bookId);
   /* 会话作用域：每个对话一个书库。没有它 = 共享库（侧边栏面板）。 */
-  if (currentScope) init.headers['X-Moshu-Scope'] = currentScope;
+  if (scope) init.headers['X-Moshu-Scope'] = scope;
   const response = await fetch(BASE + path, init);
   let data = null;
   try {
@@ -180,7 +181,7 @@ function saveDocument(path, content, expectedMtime) {
   return request('/document', { method: 'PUT', body: JSON.stringify(body) });
 }
 
-async function aiReview(path, content, instruction) {
+async function aiReview(path, content, instruction, options) {
   const body = {
     mode: 'review',
     path: path,
@@ -191,7 +192,7 @@ async function aiReview(path, content, instruction) {
   const sources = taskSources(path);
   if (sources.sources) body.sources = sources.sources;
   if (sources.context) body.context = sources.context;
-  return request('/ai/review', { method: 'POST', body: JSON.stringify(body) });
+  return request('/ai/review', { ...options, method: 'POST', body: JSON.stringify(body) });
 }
 
 /**
@@ -201,11 +202,11 @@ async function aiReview(path, content, instruction) {
  * @param {boolean|{replaceAll:boolean}} [replaceAll] 传 true（或 {replaceAll:true}）
  *        时整表替换，否则 Host 按 id 合并。第三个参数是本轮新增，旧的两位调用照旧可用。
  */
-function saveAnnotations(documentPath, annotations, replaceAll) {
+function saveAnnotations(documentPath, annotations, replaceAll, options) {
   const body = { documentPath: documentPath, annotations: annotations };
   const replace = replaceAll === true || Boolean(replaceAll && typeof replaceAll === 'object' && replaceAll.replaceAll === true);
   if (replace) body.replaceAll = true;
-  return request('/annotations', { method: 'POST', body: JSON.stringify(body) });
+  return request('/annotations', { ...options, method: 'POST', body: JSON.stringify(body) });
 }
 
 function runTask(task) {
