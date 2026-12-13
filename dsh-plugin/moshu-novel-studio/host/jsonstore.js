@@ -152,14 +152,8 @@ const held = new AsyncLocalStorage();
  * @param {() => Promise<T>|T} task
  * @returns {Promise<T>}
  */
-let activeLockKey = null;
-
 export function withPathLock(key, task) {
-  /* 跨键嵌套会死锁（A→B 与 B→A 互等；实测 600ms 无进展）。
-     目前没有跨键调用点，这里显式拒绝，免得将来有人踩进去后只能看到「卡住」。 */
-  if (activeLockKey && activeLockKey !== key) {
-    return Promise.reject(new Error(`withPathLock: 不允许跨键嵌套（已持有 ${activeLockKey}，又请求 ${key}）`));
-  }
+  /* 不要从互相依赖的队列反向取锁：文档只按「作品 → 批注文档」顺序获取。 */
   const current = held.getStore();
   if (current && current.has(key)) return Promise.resolve().then(task);
 

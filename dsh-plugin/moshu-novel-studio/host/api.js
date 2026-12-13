@@ -53,7 +53,7 @@ export { PREFIX, MAX_BODY_BYTES };
  * 前端跟着插件包立刻更新，后端要重启 DSH 才换，所以两边必须能对上号。
  * 改任何接口形状 / 加删端点时 +1。
  */
-export const API_VERSION = 6;
+export const API_VERSION = 7;
 
 /** 正文 PUT 上限 2 MB、审阅正文上限 500 KB（沿用旧后端）。 */
 const MAX_DOCUMENT_BYTES = 2_000_000;
@@ -108,6 +108,7 @@ async function handleBootstrap(ctx, res) {
 }
 
 async function handleDocumentPut(req, res) {
+  const { novelDir } = store.projectContext();
   const body = await readJsonBody(req);
   if (typeof body.content !== 'string' || body.content.length > MAX_DOCUMENT_BYTES) {
     throw new HttpError(400, '文档 content 必须是 2 MB 以内的字符串。');
@@ -119,7 +120,6 @@ async function handleDocumentPut(req, res) {
     if (!Number.isFinite(value)) throw new HttpError(400, 'expectedMtime 必须是毫秒数（bootstrap 返回的 document.mtime）。');
     expectedMtime = value;
   }
-  const { novelDir } = store.projectContext();
   const saved = await store.saveDocument(novelDir, body.path, body.content, {
     create: false,
     keep: readSettings().backupKeep,
@@ -129,6 +129,7 @@ async function handleDocumentPut(req, res) {
 }
 
 async function handleDocumentPost(req, res) {
+  const { novelDir } = store.projectContext();
   const body = await readJsonBody(req);
   let content;
   if (typeof body.content === 'string') content = body.content;
@@ -136,7 +137,6 @@ async function handleDocumentPost(req, res) {
     throw new HttpError(400, '文档 content 必须是字符串。');
   } else content = '';
   if (content.length > MAX_DOCUMENT_BYTES) throw new HttpError(400, '文档 content 必须是 2 MB 以内的字符串。');
-  const { novelDir } = store.projectContext();
   /* 新建文档前**不要** initializeProject：空书架时那会把《雾隐之城》造出来。 */
   const saved = await store.saveDocument(novelDir, body.path, content, { create: true, keep: readSettings().backupKeep });
   /* 章节标题存在 chapters.json，不写进正文 */
@@ -149,6 +149,7 @@ async function handleDocumentPost(req, res) {
 }
 
 async function handleAnnotationsPost(req, res) {
+  const { novelDir } = store.projectContext();
   const body = await readJsonBody(req);
   const batch = Array.isArray(body.annotations);
   const incoming = batch ? requireArray(body.annotations, 'annotations') : [body.annotation || body];
@@ -178,7 +179,6 @@ async function handleAnnotationsPost(req, res) {
     requireText(item.comment, 'comment', 20_000);
     if (!['open', 'resolved', 'stale'].includes(item.status)) item.status = 'open';
   }
-  const { novelDir } = store.projectContext();
   /* 「读当前表 → 按 id 合并 → 写回」必须在同一把锁里，否则并发保存互相覆盖（审计 P0-4：16 并发只落 1 条）。 */
   await jsonstore.withDocLock(novelDir, 'annotations.json', async () => {
     const current = replaceAll ? [] : await jsonstore.readArray(novelDir, 'annotations.json', []);
@@ -222,9 +222,9 @@ async function handleMemoryPost(req, res) {
 }
 
 async function handleMapGet(_ctx, _req, res) {
-  const { novelDir } = store.projectContext();
+  const { novelDir, book } = store.projectContext();
   const [map, assets] = await Promise.all([store.readMap(novelDir), assetsApi.listAssetsWithSvg(novelDir)]);
-  sendJson(res, 200, { map, assets });
+  sendJson(res, 200, { map, assets, bookId: book?.id });
 }
 
 async function handleAssetsGet(_ctx, _req, res) {
@@ -239,6 +239,7 @@ async function handleAssetsDelete(_ctx, req, res) {
 }
 
 async function handleMapPost(req, res) {
+  const { novelDir } = store.projectContext();
   const body = await readJsonBody(req);
   const raw = body.map && typeof body.map === 'object' ? body.map : body;
   /* 地图现在整份由数据绘制（陆地多边形 / 山脉 / 森林 / 河流 / 路线 / 地点），
@@ -252,7 +253,6 @@ async function handleMapPost(req, res) {
     throw new HttpError(400, '这次没有携带任何地图内容（landmasses/locations/…）。如果确实要清空地图，请把这些字段显式传成空数组。');
   }
   const map = validateMap(raw);
-  const { novelDir } = store.projectContext();
   await jsonstore.writeObject(novelDir, 'maps/main.map.json', map);
   sendJson(res, 200, { ok: true, map });
 }
@@ -337,12 +337,12 @@ function requestSignal(req) {
 }
 
 async function handleReviewPost(ctx, req, res) {
+  const { novelDir } = store.projectContext();
   const body = await readJsonBody(req);
   const documentPath = requireText(body.documentPath || body.path, 'documentPath', 500);
   if (typeof body.content === 'string' && body.content.length > MAX_REVIEW_BYTES) {
     throw new HttpError(400, `文档 content 必须是 ${Math.round(MAX_REVIEW_BYTES / 1000)} KB 以内的字符串。`);
   }
-  const { novelDir } = store.projectContext();
   // 注意：projectContext().settings 只有 provider/model/novelDir，
   // 审阅还用得到 reviewFocus / maxAnnotations / contextRelatedDocs / contextMemories，
   // 所以这里和 /ai/run 一样取「默认值 ← settings.json 合法覆盖」的完整设置。
@@ -558,20 +558,24 @@ function handleSettingsGet(_ctx, _req, res) {
 }
 
 async function handleTimelineGet(_ctx, _req, res) {
-  const { novelDir } = store.projectContext();
-  const events = await timelineApi.readTimeline(novelDir);
-  sendJson(res, 200, { ok: true, events });
+  const { novelDir, book } = store.projectContext();
+  const timeline = await timelineApi.readTimelineVersion(novelDir);
+  sendJson(res, 200, { ok: true, bookId: book?.id, ...timeline });
 }
 
 async function handleTimelinePost(_ctx, req, res) {
-  const body = await readJsonBody(req);
+  // Resolve identity before waiting for the body; this request stays bound to that book.
   const { novelDir } = store.projectContext();
+  const body = await readJsonBody(req);
   if (!body || !Array.isArray(body.events)) {
     throw new HttpError(400, '请求里缺少 events 数组。');
   }
+  if (body.expectedRevision === undefined) {
+    throw new HttpError(428, '请先重新读取时间线，再保存修改。');
+  }
   /* 作者在界面上改的时间线：整份写回（带锁、带校验）。 */
-  const saved = await timelineApi.writeTimeline(novelDir, body.events);
-  sendJson(res, 200, { ok: true, events: saved });
+  const saved = await timelineApi.saveTimelineVersion(novelDir, body.events, body.expectedRevision);
+  sendJson(res, 200, { ok: true, ...saved });
 }
 
 async function handleOutlineGet(_ctx, _req, res) {

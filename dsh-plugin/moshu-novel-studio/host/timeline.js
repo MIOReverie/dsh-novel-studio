@@ -8,13 +8,14 @@
  * 这里只负责读写与校验，不做任何"猜测式补全"。
  */
 import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { HttpError } from './errors.js';
 import * as jsonstore from './jsonstore.js';
 
 const FILE = 'timeline.json';
 const MAX_EVENTS = 400;
-const TYPES = ['conflict', 'revelation', 'journey', 'dialogue', 'decision', 'other'];
+const TYPES = ['conflict', 'revelation', 'journey', 'dialogue', 'decision', 'turning', 'other'];
 
 function text(value, max) {
   return String(value === undefined || value === null ? '' : value).trim().slice(0, max);
@@ -54,26 +55,73 @@ export function normalizeEvent(raw, index) {
     laneName: text(item.laneName, 40),
     thread: text(item.thread, 10) === 'dark' ? 'dark' : 'bright',
     links: normalizeLinks(item.links),
+    order: Number.isFinite(item.order) ? item.order : index,
   };
+}
+
+/** Normalize the entire graph before reading, checking revisions, or persisting. */
+function normalizeGraph(events) {
+  const list = events.map(normalizeEvent).filter((item) => item.title);
+  const ids = new Set(list.map((item) => item.id));
+  return list.map((item) => {
+    const seen = new Set();
+    const links = item.links.filter(({ target, kind }) => {
+      const edge = JSON.stringify([target, kind]);
+      if (target === item.id || !ids.has(target) || seen.has(edge)) return false;
+      seen.add(edge);
+      return true;
+    });
+    return { ...item, links };
+  });
+}
+
+function revisionOf(events) {
+  return createHash('sha256').update(JSON.stringify(events)).digest('hex');
 }
 
 /** 读全部事件。文件不存在就是空数组（不是错误）。 */
 export async function readTimeline(root) {
-  const list = await jsonstore.readArray(root, FILE, []);
-  return (Array.isArray(list) ? list : []).map(normalizeEvent).filter((item) => item.title);
+  return normalizeGraph(await jsonstore.readArray(root, FILE, []));
 }
 
-/** 覆写整条时间线（调用方已经算好最终列表）。 */
-export async function writeTimeline(root, events) {
-  const list = (Array.isArray(events) ? events : []).map(normalizeEvent).filter((item) => item.title);
-  if (list.length > MAX_EVENTS) throw new HttpError(400, `时间线事件太多了（上限 ${MAX_EVENTS} 条）。`);
-  const ids = new Set();
-  for (const item of list) {
-    if (ids.has(item.id)) throw new HttpError(400, `时间线里有重复的 id「${item.id}」。`);
-    ids.add(item.id);
-  }
-  await jsonstore.writeArray(root, FILE, list);
-  return list;
+export async function readTimelineVersion(root) {
+  const events = await readTimeline(root);
+  return { events, revision: revisionOf(events) };
+}
+
+/** Legacy callers may force a full replacement through the same serialized write path. */
+export async function writeTimeline(root, events, { expectedRevision } = {}) {
+  return jsonstore.withDocLock(root, FILE, async () => {
+    if (!Array.isArray(events)) throw new HttpError(400, 'events 必须是数组。');
+    if (events.length > MAX_EVENTS) throw new HttpError(400, `时间线事件太多了（上限 ${MAX_EVENTS} 条）。`);
+    if (expectedRevision !== undefined) {
+      if (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision)) {
+        throw new HttpError(400, '时间线版本标记无效，请重新加载。');
+      }
+      const current = await readTimelineVersion(root);
+      if (current.revision !== expectedRevision) {
+        throw new HttpError(409, '时间线已在别处更新。你的草稿未覆盖磁盘版本。', {
+          details: { conflict: 'timeline', revision: current.revision },
+        });
+      }
+    }
+    if (events.some((event) => !text(event?.title, 120))) {
+      throw new HttpError(400, '每条时间线事件都需要标题。');
+    }
+    const list = normalizeGraph(events);
+    const ids = new Set();
+    for (const item of list) {
+      if (ids.has(item.id)) throw new HttpError(400, `时间线里有重复的 id「${item.id}」。`);
+      ids.add(item.id);
+    }
+    await jsonstore.writeArray(root, FILE, list);
+    return list;
+  });
+}
+
+export async function saveTimelineVersion(root, events, expectedRevision) {
+  const saved = await writeTimeline(root, events, { expectedRevision });
+  return { events: saved, revision: revisionOf(saved) };
 }
 
 /** 单条增删改（AI 与界面都走这里）。 */
@@ -83,19 +131,20 @@ export async function mutateTimeline(root, action, payload) {
     const list = current.slice();
 
     if (action === 'add') {
-      const event = normalizeEvent({ ...payload, id: text(payload?.id, 60) || `evt-${Date.now().toString(36)}` }, list.length);
+      const event = normalizeEvent({ ...payload, id: text(payload?.id, 60) || `evt-${randomUUID()}` }, list.reduce((max, item) => Math.max(max, item.order), -1) + 1);
       if (!event.title) throw new HttpError(400, '事件要有 title。');
       list.push(event);
-      await writeTimeline(root, list);
-      return { event, total: list.length, added: true };
+      const saved = await writeTimeline(root, list);
+      return { event: saved.at(-1), total: saved.length, added: true };
     }
     if (action === 'update') {
       const id = text(payload?.id, 60);
       const at = list.findIndex((item) => item.id === id);
       if (at < 0) throw new HttpError(404, `时间线里没有 id 为「${id}」的事件。`);
       list[at] = normalizeEvent({ ...list[at], ...payload, id }, at);
-      await writeTimeline(root, list);
-      return { event: list[at], total: list.length, updated: true };
+      if (!list[at].title) throw new HttpError(400, '事件要有 title。');
+      const saved = await writeTimeline(root, list);
+      return { event: saved[at], total: saved.length, updated: true };
     }
     if (action === 'remove') {
       const id = text(payload?.id, 60);

@@ -2164,25 +2164,16 @@ async function timelineWriteTool(args) {
     throw new ToolRefusal('BAD_ACTION', 'action 只能是 add / update / remove / replace。');
   }
 
-  const payload = action === 'remove'
-    ? { id: asText(args?.id).trim() }
-    : {
-      ...(args?.id ? { id: asText(args.id).trim() } : {}),
-      title: asText(args?.title),
-      date: asText(args?.date),
-      era: asText(args?.era),
-      description: asText(args?.description),
-      characters: Array.isArray(args?.characters) ? args.characters : [],
-      chapterId: asText(args?.chapterId),
-      chapterTitle: asText(args?.chapterTitle),
-      location: asText(args?.location),
-      type: asText(args?.type),
-      lane: asText(args?.lane),
-      laneName: asText(args?.laneName),
-      thread: asText(args?.thread),
-      links: Array.isArray(args?.links) ? args.links : [],
-    };
-  if (action !== 'remove' && !String(payload.title || '').trim()) {
+  const payload = { ...(args?.id ? { id: asText(args.id).trim() } : {}) };
+  if (action !== 'remove') {
+    for (const field of ['title', 'date', 'era', 'description', 'chapterId', 'chapterTitle', 'location', 'type', 'lane', 'laneName', 'thread']) {
+      if (args && Object.hasOwn(args, field)) payload[field] = asText(args[field]);
+    }
+    for (const field of ['characters', 'links']) {
+      if (Array.isArray(args?.[field])) payload[field] = args[field];
+    }
+  }
+  if ((action === 'add' || Object.hasOwn(payload, 'title')) && !payload.title?.trim()) {
     throw new ToolRefusal('MISSING_TITLE', '事件要有 title：这一步发生了什么（一句话）。');
   }
 
