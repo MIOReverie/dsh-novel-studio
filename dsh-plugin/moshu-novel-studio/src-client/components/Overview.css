@@ -73,3 +73,22 @@
   .moshu-root .ov-chapter{grid-template-columns:28px minmax(0,1fr) auto}
   .moshu-root .ov-chapter-words{display:none}
 }
+
+/* Workflow shortcuts: keep the next action above statistics on desktop and mobile. */
+.moshu-root .ov-hero {
+  padding:clamp(14px,3vw,27px);border:1px solid var(--moshu-line);border-radius:16px;
+  background:linear-gradient(145deg,color-mix(in oklab,var(--dsw-alias-state-business-primary,var(--moshu-ink)) 10%,var(--moshu-surface)),var(--moshu-surface) 65%);
+}
+.moshu-root .ov-eyebrow {font-size:12px;color:var(--moshu-muted)}
+.moshu-root .ov-hero h2 {margin:4px 0 16px;font-size:clamp(23px,4vw,34px);line-height:1.15;overflow-wrap:anywhere}
+.moshu-root .ov-next {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:8px}
+.moshu-root .ov-next button {
+  display:grid;gap:4px;text-align:left;min-width:0;padding:10px 12px;border:1px solid var(--moshu-line);
+  border-radius:10px;color:inherit;background:var(--moshu-surface);cursor:pointer;font:inherit;
+}
+.moshu-root .ov-next button:hover {background:var(--moshu-hover)}
+.moshu-root .ov-next button:focus-visible {outline:2px solid var(--dsw-alias-state-business-primary,var(--moshu-ink));outline-offset:2px}
+.moshu-root .ov-next .ov-next-primary {
+  border-color:color-mix(in oklab,var(--dsw-alias-state-business-primary,var(--moshu-ink)) 55%,transparent);
+}
+.moshu-root .ov-next button span {font-size:11px;color:var(--moshu-muted);overflow-wrap:anywhere}

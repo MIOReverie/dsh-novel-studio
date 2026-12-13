@@ -24,7 +24,7 @@ const TEMPLATES = {
 };
 
 function categoryOf(document) {
-  if (document.type === 'character' || document.type === 'location' || document.type === 'world') return document.type;
+  if (document.type === 'character' || document.type === 'location' || document.type === 'faction' || (document.type === 'world' && /^world\//.test(document.path))) return document.type;
   const match = document.path.toLowerCase().match(/(?:^|\/)(characters?|人物|factions?|势力|locations?|地点|world|设定)(?:\/|$)/i);
   if (!match) return null;
   return /char|人物/.test(match[1]) ? 'character' : /fact|势力/.test(match[1]) ? 'faction' : /loc|地点/.test(match[1]) ? 'location' : 'world';
@@ -63,7 +63,7 @@ function MarkdownPreview({ content }) {
   return <Markdown content={content} className="markdown-preview" />;
 }
 
-function Library({ documents, onSave }) {
+function Library({ documents, onSave, target, onDocumentCreated, scope, bookId }) {
   const entries = useMemo(
     () => documents.map(document => ({ document, category: categoryOf(document) })).filter(item => !!item.category),
     [documents],
@@ -82,8 +82,16 @@ function Library({ documents, onSave }) {
   const [notice, setNotice] = useState('');
   const titleInput = useRef(null);
 
-  const visible = entries.filter(item => item.category === category && `${item.document.title} ${item.document.content}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const selected = visible.find(item => item.document.id === selectedId) || visible[0] || null;
+  const visible = entries.filter(item => (query.trim() || item.category === category) && `${item.document.title} ${item.document.content}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const selected = (editing ? entries : visible).find(item => item.document.id === selectedId) || (editing ? null : visible[0]) || null;
+
+  useEffect(() => {
+    const found = target && documents.find((doc) => doc.path === target.path);
+    const type = found && categoryOf(found);
+    if (!type) return;
+    if (editing && !window.confirm('打开其他资料会放弃当前未保存的编辑。继续吗？')) return;
+    setCategory(type); setQuery(''); setMode('documents'); setSelectedId(found.id); setEditing(false);
+  }, [target]);
 
   useEffect(() => {
     if (creating && titleInput.current) titleInput.current.focus();
@@ -117,12 +125,14 @@ function Library({ documents, onSave }) {
   });
 
   function select(document) {
+    if (busy || (editing && !window.confirm('放弃未保存的资料修改？'))) return;
+    setMode('documents'); setQuery(''); setCategory(categoryOf(document));
     setSelectedId(document.id); setEditing(false); setError(''); setNotice('');
   }
 
   function beginEdit() {
     if (!selected) return;
-    setDraft(selected.document.content); setEditing(true); setError(''); setNotice('');
+    setSelectedId(selected.document.id); setDraft(selected.document.content); setEditing(true); setError(''); setNotice('');
   }
 
   async function saveSelected() {
@@ -147,7 +157,9 @@ function Library({ documents, onSave }) {
       const content = `# ${title}${TEMPLATES[newCategory]}`;
       /* 内容已经在 body 里了，POST 就把它写进磁盘。以前这里再调一次 onSave →
          同一个文件被写两遍；第二次失败就报「创建失败」而文件其实已经存在。 */
-      await request('/document', { method: 'POST', body: JSON.stringify({ path, content }) });
+      const saved = await request('/document', { method: 'POST', scope, bookId, body: JSON.stringify({ path, content }) });
+      if (onDocumentCreated) onDocumentCreated({ path, content, mtime: saved?.mtime });
+      setEditing(false); setQuery('');
       setCategory(newCategory); setSelectedId(path.replace(/\.md$/i, '')); setCreating(false); setNewTitle('');
       setNotice(`已创建《${title}》`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '创建失败，请重试'); }
@@ -159,18 +171,18 @@ function Library({ documents, onSave }) {
     <style dangerouslySetInnerHTML={{ __html: css }} />
     <header className="library-header">
       <div><h1>世界资料库</h1></div>
-      <button type="button" className="primary-button" onClick={() => { setCreating(true); setNewCategory(category); setError(''); }}><Plus size={17} />新建资料</button>
+      <button type="button" className="primary-button" disabled={editing || busy} onClick={() => { setCreating(true); setNewCategory(category); setError(''); }}><Plus size={17} />新建资料</button>
     </header>
 
     <div className="library-toolbar">
       <div className="library-search">
         <Search size={17} />
-        <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称或设定内容…" aria-label="搜索资料" />
+        <input value={query} disabled={editing || busy} onChange={event => setQuery(event.target.value)} placeholder="搜索名称或设定内容…" aria-label="搜索资料" />
         {query && <button type="button" onClick={() => setQuery('')} aria-label="清空搜索"><X size={15} /></button>}
       </div>
       <div className="segmented-control" aria-label="资料视图">
         <button type="button" className={mode === 'documents' ? 'active' : ''} onClick={() => setMode('documents')}><BookOpen size={16} />资料</button>
-        <button type="button" className={mode === 'relationships' ? 'active' : ''} onClick={() => setMode('relationships')}><Network size={16} />人物关系</button>
+        <button type="button" className={mode === 'relationships' ? 'active' : ''} disabled={editing || busy} onClick={() => setMode('relationships')}><Network size={16} />人物关系</button>
       </div>
     </div>
 
@@ -193,7 +205,7 @@ function Library({ documents, onSave }) {
               type="button"
               className="person-node"
               key={name}
-              onClick={() => { if (person) { setCategory('character'); setMode('documents'); select(person); } }}
+              onClick={() => { if (person) select(person); }}
             >
               <span><MessageSquareText size={20} /></span>
               <strong>{name}</strong>
@@ -224,7 +236,8 @@ function Library({ documents, onSave }) {
             type="button"
             className={category === item.id ? 'active' : ''}
             key={item.id}
-            onClick={() => { setCategory(item.id); setSelectedId(''); setEditing(false); }}
+            disabled={editing || busy}
+            onClick={() => { setQuery(''); setCategory(item.id); setSelectedId(''); }}
           ><Icon size={17} />{item.label}<span>{entries.filter(entry => entry.category === item.id).length}</span></button>;
         })}
       </nav>

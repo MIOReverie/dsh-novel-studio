@@ -34,14 +34,22 @@ const COL_W = 190;
 const ROW_H = 88;
 const PAD_X = 24;
 const NODE_W = 168;
-const GAP = 12;
+const EMPTY_EVENTS = [];
+let fallbackId = 0;
+
+function draftId() {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? 'evt-' + crypto.randomUUID()
+    : 'evt-' + Date.now().toString(36) + '-' + (++fallbackId).toString(36);
+}
 
 function sortEvents(events) {
   return events.slice().sort((a, b) => {
     const an = Number(a.order);
     const bn = Number(b.order);
     if (Number.isFinite(an) && Number.isFinite(bn) && an !== bn) return an - bn;
-    return String(a.id).localeCompare(String(b.id));
+    // Stable sort preserves the on-disk order for old events and equal order values.
+    return 0;
   });
 }
 
@@ -61,36 +69,65 @@ function buildLanes(events) {
 }
 
 function Timeline(props) {
-  const incoming = Array.isArray(props && props.events) ? props.events : [];
+  const incoming = Array.isArray(props && props.events) ? props.events : EMPTY_EVENTS;
   const onOpenChapter = props && typeof props.onOpenChapter === 'function' ? props.onOpenChapter : null;
+  const chapters = (props.documents || []).filter((doc) => doc.type === 'chapter' || /^chapters\//.test(doc.path));
   const notify = props && typeof props.onNotify === 'function' ? props.onNotify : function () { };
 
   const [events, setEvents] = useState(incoming);
   const [selectedId, setSelectedId] = useState('');
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [revisionReady, setRevisionReady] = useState(false);
   const [error, setError] = useState('');
+  const [conflict, setConflict] = useState(false);
   const [linkDraft, setLinkDraft] = useState({ target: '', kind: 'cause' });
   const eventsRef = useRef(events);
-  eventsRef.current = events;
-  const loadedOnce = useRef(false);
+  const revisionRef = useRef('');
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const versionRef = useRef(0);
+  const loadRef = useRef(null);
+  const mounted = useRef(false);
 
-  /* 初次从接口取（作者 edits 落在 timeline.json，bootstrap 也给一份，优先接口） */
-  useEffect(function () {
-    let alive = true;
-    api.request('/timeline').then(function (payload) {
-      if (!alive || !payload || !Array.isArray(payload.events)) return;
-      loadedOnce.current = true;
-      setEvents(payload.events);
-    }).catch(function () { /* 接口不可用时用 props 里的数据 */ });
-    return function () { alive = false; };
+  function replaceEvents(next, isDirty) {
+    eventsRef.current = next;
+    dirtyRef.current = isDirty;
+    setEvents(next);
+    setDirty(isDirty);
+  }
+
+  async function refresh(discard = false) {
+    if (savingRef.current || (dirtyRef.current && !discard)) return;
+    loadRef.current?.abort();
+    const ctl = new AbortController();
+    loadRef.current = ctl;
+    const version = ++versionRef.current;
+    try {
+      const payload = await api.request('/timeline', { signal: ctl.signal, scope: props.scope, bookId: props.bookId });
+      if (!mounted.current || ctl.signal.aborted || version !== versionRef.current || (dirtyRef.current && !discard)) return;
+      if (!payload || !Array.isArray(payload.events) || typeof payload.revision !== 'string') {
+        throw new Error('宿主未返回时间线版本，请更新插件的 Host 半后重试。');
+      }
+      if (payload.bookId !== props.bookId) throw new Error('当前作品已经切换，请重新打开时间线。');
+      revisionRef.current = payload.revision;
+      setRevisionReady(true);
+      replaceEvents(payload.events, false);
+      setError('');
+      setConflict(false);
+    } catch (reason) {
+      if (!mounted.current || ctl.signal.aborted || version !== versionRef.current) return;
+      setError(reason?.message || '读取时间线失败，请重试。');
+    }
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; loadRef.current?.abort(); };
   }, []);
 
-  /* props 变化（AI 刚写过）且本地没改动时同步 */
-  useEffect(function () {
-    if (dirty || !loadedOnce.current) return;
-    setEvents(incoming);
-  }, [incoming, dirty]);
+  // Bootstrap 提示资料变化只触发重新读取，不直接拿旧 props 覆盖保存结果或本地草稿。
+  useEffect(() => { void refresh(); }, [incoming]);
 
   const ordered = useMemo(() => sortEvents(events), [events]);
   const lanes = useMemo(() => buildLanes(ordered), [ordered]);
@@ -99,7 +136,7 @@ function Timeline(props) {
     const pos = new Map();
     ordered.forEach((event, index) => {
       const laneIndex = lanes.findIndex((lane) => lane.id === String(event.lane || 'main'));
-      pos.set(event.id, { x: PAD_X + index * COL_W, y: (laneIndex < 0 ? 0 : laneIndex) * ROW_H + ROW_H / 2 });
+      pos.set(event.id, { x: PAD_X + COL_W / 2 + index * COL_W, y: (laneIndex < 0 ? 0 : laneIndex) * ROW_H + ROW_H / 2 });
     });
     return pos;
   }, [ordered, lanes]);
@@ -129,10 +166,15 @@ function Timeline(props) {
   }, [ordered, positions]);
 
   const selected = ordered.find((event) => event.id === selectedId) || null;
+  const linkedChapter = selected && (
+    chapters.find((doc) => [doc.id, doc.path].includes(selected.chapterId)) ||
+    chapters.find((doc) => selected.chapterTitle && doc.title === selected.chapterTitle)
+  );
 
   function patch(next) {
-    setEvents(next);
-    setDirty(true);
+    if (!revisionRef.current) return;
+    versionRef.current++;
+    replaceEvents(next, true);
   }
 
   function updateSelected(value) {
@@ -140,25 +182,60 @@ function Timeline(props) {
   }
 
   async function persist() {
+    if (savingRef.current || !dirtyRef.current || !revisionRef.current || conflict) return;
+    const snapshot = eventsRef.current;
+    const revision = revisionRef.current;
+    versionRef.current++;
+    loadRef.current?.abort();
+    savingRef.current = true;
     setBusy(true);
     setError('');
     try {
-      const saved = await api.request('/timeline', { method: 'POST', body: JSON.stringify({ events: eventsRef.current }) });
-      if (saved && Array.isArray(saved.events)) {
-        setEvents(saved.events);
-        setDirty(false);
+      const saved = await api.request('/timeline', {
+        scope: props.scope,
+        bookId: props.bookId,
+        method: 'POST',
+        body: JSON.stringify({ events: snapshot, expectedRevision: revision }),
+      });
+      if (!mounted.current) return;
+      if (!saved || !Array.isArray(saved.events) || typeof saved.revision !== 'string') {
+        throw new Error('宿主没有返回新的时间线版本，未确认保存。');
+      }
+      revisionRef.current = saved.revision;
+      if (eventsRef.current === snapshot) {
+        replaceEvents(saved.events, false);
         notify('时间线已保存');
+      } else {
+        notify('已保存上一版，之后的编辑还没有保存。');
       }
     } catch (reason) {
-      setError(reason && reason.message ? reason.message : '保存失败');
+      if (!mounted.current) return;
+      setConflict(reason?.status === 409 && reason?.body?.conflict === 'timeline');
+      setError(reason?.message || '保存失败');
     } finally {
-      setBusy(false);
+      savingRef.current = false;
+      if (mounted.current) setBusy(false);
     }
+  }
+
+  function discardAndReload() {
+    if (!dirtyRef.current || window.confirm('重新加载会丢弃当前未保存的时间线草稿。确定继续？')) {
+      void refresh(true);
+    }
+  }
+
+  function downloadDraft() {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(eventsRef.current, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'moshu-timeline-draft.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   function addEvent() {
     const current = eventsRef.current;
-    const id = 'evt-' + Date.now().toString(36);
+    const id = draftId();
     const lane = selected ? String(selected.lane || 'main') : (lanes[0] ? lanes[0].id : 'main');
     const laneName = selected ? String(selected.laneName || '') : (lanes[0] ? lanes[0].name : '主线');
     const next = current.concat([{
@@ -169,7 +246,7 @@ function Timeline(props) {
       type: 'other', lane, laneName,
       thread: selected && selected.thread === 'dark' ? 'dark' : 'bright',
       links: [],
-      order: current.length,
+      order: current.reduce((max, event) => Math.max(max, Number.isFinite(event.order) ? event.order : -1), -1) + 1,
     }]);
     patch(next);
     setSelectedId(id);
@@ -206,11 +283,23 @@ function Timeline(props) {
     patch(eventsRef.current.map((event) => (String(event.lane || 'main') === laneId ? { ...event, thread: nextThread } : event)));
   }
 
+  useEffect(() => {
+    if (!dirty) return;
+    function onBeforeUnload(event) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
   useEffect(function () {
     function onKeyDown(event) {
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 's') {
         event.preventDefault();
-        void persist();
+        void persistRef.current();
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -232,8 +321,10 @@ function Timeline(props) {
         <div className="tl-bar-actions">
           {error ? <span className="tl-error" role="alert">{error}</span> : null}
           {dirty ? <span className="tl-dirty">未保存</span> : null}
-          <button type="button" className="tl-btn" onClick={addEvent} disabled={busy}><Plus size={14} />新建事件</button>
-          <button type="button" className="tl-btn is-primary" onClick={() => void persist()} disabled={busy || !dirty}>
+          {dirty ? <button type="button" className="tl-btn" onClick={downloadDraft}>下载我的草稿</button> : null}
+          {error && (conflict || !revisionReady) ? <button type="button" className="tl-btn" onClick={discardAndReload}>重新读取</button> : null}
+          <button type="button" className="tl-btn" onClick={addEvent} disabled={busy || !revisionReady}><Plus size={14} />新建事件</button>
+          <button type="button" className="tl-btn is-primary" onClick={() => void persist()} disabled={busy || !dirty || !revisionReady || conflict}>
             <Save size={14} />{busy ? '保存中…' : '保存'}
           </button>
         </div>
@@ -248,6 +339,7 @@ function Timeline(props) {
               key={lane.id}
               type="button"
               className={'tl-lane-item is-' + lane.thread}
+              disabled={!revisionReady}
               onClick={() => toggleLaneThread(lane.id)}
               title={lane.thread === 'dark' ? '当前是暗线，点击改为明线' : '当前是明线，点击改为暗线'}
             >
@@ -306,7 +398,7 @@ function Timeline(props) {
         </div>
 
         {/* 右侧：选中事件的编辑面板 */}
-        {selected ? (
+        {selected && revisionReady ? (
           <aside className="tl-detail">
             <header className="tl-detail-head">
               <span className="tl-detail-title">编辑事件</span>
@@ -364,6 +456,16 @@ function Timeline(props) {
               </label>
             </div>
 
+            <label className="tl-field">关联章节
+              <select value={linkedChapter?.id || ''} onChange={(event) => {
+                const chapter = chapters.find((doc) => doc.id === event.target.value);
+                updateSelected({ chapterId: chapter?.id || '', chapterTitle: chapter?.title || '' });
+              }}>
+                <option value="">{selected.chapterId || selected.chapterTitle ? '原章节已找不到，可重新关联' : '不关联章节'}</option>
+                {chapters.map((doc) => <option key={doc.id} value={doc.id}>{doc.title}</option>)}
+              </select>
+            </label>
+
             <div className="tl-links-edit">
               <p className="tl-links-title">剧情关系</p>
               {(selected.links || []).length ? (selected.links || []).map((link, index) => {
@@ -393,8 +495,8 @@ function Timeline(props) {
             </div>
 
             <div className="tl-detail-foot">
-              {selected.chapterTitle || selected.chapterId ? (
-                <button type="button" className="tl-btn" onClick={() => onOpenChapter && onOpenChapter(selected.chapterId || selected.chapterTitle)}>打开章节</button>
+              {linkedChapter ? (
+                <button type="button" className="tl-btn" onClick={() => onOpenChapter && onOpenChapter(linkedChapter.id)}>打开章节</button>
               ) : null}
               <button type="button" className="tl-btn is-danger" onClick={() => removeEvent(selected.id)}>删除事件</button>
             </div>

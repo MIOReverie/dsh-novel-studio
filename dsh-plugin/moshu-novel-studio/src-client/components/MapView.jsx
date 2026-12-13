@@ -1290,10 +1290,10 @@ function MapView(props) {
     const pull = async () => {
       if (!alive || dirtyRef.current || gestureRef.current || savingRef.current) return;
       try {
-        const payload = await request('/map');
-        if (!alive || !payload) return;
+        const payload = await request('/map', { scope: props.scope, bookId: props.bookId });
+        if (!alive || !payload || (props.bookId && payload.bookId !== props.bookId)) return;
         if (Array.isArray(payload.assets)) setAssets(payload.assets);
-        if (payload.map && !dirtyRef.current && !gestureRef.current) {
+        if (payload.map && !dirtyRef.current && !gestureRef.current && !savingRef.current) {
           const next = normalizeMap(payload.map);
           const before = JSON.stringify(mapRef.current);
           if (JSON.stringify(next) !== before) {
@@ -2156,8 +2156,12 @@ function MapView(props) {
         return request('/map', { method: 'POST', body: JSON.stringify({ map: payload }) });
       })
       .then(() => {
-        markDirty(false);
-        notify('地图已保存。');
+        if (mapRef.current === payload) {
+          markDirty(false);
+          notify('地图已保存。');
+        } else {
+          notify('地图上一版已保存，之后的编辑还没有保存。');
+        }
       })
       .catch((error) => {
         lastSentRef.current = null;

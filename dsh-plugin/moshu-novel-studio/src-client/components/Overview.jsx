@@ -20,14 +20,17 @@ function metadata(content, key) {
   return line ? line[1].trim() : '';
 }
 
-/** 非空白字符数（和编辑器状态栏同一口径）。 */
+/** 正文字数估算：不把文件头和标题当作正文。 */
 function charsOf(content) {
-  return String(content || '').replace(/\s/g, '').length;
+  const body = String(content || '').replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trimStart().replace(/^#\s+[^\r\n]*(?:\r?\n|$)/, '');
+  return Array.from(body.replace(/\s/g, '')).length;
 }
 
 function Overview(props) {
   const documents = Array.isArray(props.documents) ? props.documents : [];
   const project = props.project || {};
+  const onNavigate = props.onNavigate || function () {};
+  const onOpenDocument = props.onOpenDocument || function () {};
   const onOpenChapter = typeof props.onOpenChapter === 'function' ? props.onOpenChapter : function () {};
 
   const chapters = documents
@@ -39,8 +42,13 @@ function Overview(props) {
 
   const total = chapters.reduce(function (sum, doc) { return sum + charsOf(doc.content); }, 0);
   const done = chapters.filter(function (doc) { return metadata(doc.content, 'status') === '已完成'; }).length;
-  const writing = chapters.filter(function (doc) { return metadata(doc.content, 'status') === '草稿'; }).length;
-  const empty = chapters.filter(function (doc) { return charsOf(String(doc.content || '').replace(/^#[^\n]*\n?/, '')) < 200; }).length;
+  const statusOf = (doc) => metadata(doc.content, 'status') === '已完成' ? '已完成' : charsOf(doc.content) ? '草稿' : '未开始';
+  const writing = chapters.filter((doc) => statusOf(doc) === '草稿').length;
+  const empty = chapters.length - done - writing;
+  const chapterPaths = new Set(chapters.map((doc) => doc.path));
+  const open = (project.annotations || []).filter((note) => note && note.status === 'open' && chapterPaths.has(note.documentPath));
+  const reviewChapter = chapters.find((doc) => open.some((note) => note.documentPath === doc.path));
+  const latestChapter = [...chapters].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
   const progress = chapters.length ? Math.round((done / chapters.length) * 100) : 0;
 
   const recent = documents
@@ -64,13 +72,30 @@ function Overview(props) {
     { className: 'moshu-root overview-page' },
     h('style', { dangerouslySetInnerHTML: { __html: css } }),
 
+    h('section', { className: 'ov-hero' },
+      h('span', { className: 'ov-eyebrow' }, '作者工作台'),
+      h('h2', null, project.name || '当前作品'),
+      h('div', { className: 'ov-next' },
+        h('button', { type: 'button', className: 'ov-next-primary', onClick: () => latestChapter ? openChapter(latestChapter) : onNavigate('write') },
+          h('strong', null, latestChapter ? '继续写作' : '开始第一章'),
+          h('span', null, latestChapter ? titleOf(latestChapter) : '打开创作空间，新建章节')),
+        h('button', { type: 'button', onClick: () => reviewChapter ? openChapter(reviewChapter) : onNavigate('tasks') },
+          h('strong', null, reviewChapter ? '处理批注' : '查看审阅'),
+          h('span', null, open.length ? open.length + ' 条未处理批注' : '查看 AI 审阅与执行记录')),
+        h('button', { type: 'button', onClick: () => onNavigate('outline') },
+          h('strong', null, '梳理故事'), h('span', null, '展开大纲和章节安排')),
+        h('button', { type: 'button', onClick: () => onNavigate('library') },
+          h('strong', null, '查找设定'), h('span', null, '人物、地点、势力与世界规则')),
+      ),
+    ),
+
     h(
       'section',
       { className: 'ov-stats' },
       h('div', { className: 'ov-stat' }, h('span', null, '章节'), h('strong', null, chapters.length)),
-      h('div', { className: 'ov-stat' }, h('span', null, '字数'), h('strong', null, total.toLocaleString())),
+      h('div', { className: 'ov-stat' }, h('span', null, '正文字数（估算）'), h('strong', null, total.toLocaleString())),
       h('div', { className: 'ov-stat' }, h('span', null, '已完成'), h('strong', null, done)),
-      h('div', { className: 'ov-stat' }, h('span', null, '未成稿'), h('strong', null, empty)),
+      h('div', { className: 'ov-stat' }, h('span', null, '未开始'), h('strong', null, empty)),
       h('div', { className: 'ov-stat' }, h('span', null, '资料'), h('strong', null, referenceDocs.length)),
     ),
 
@@ -93,7 +118,7 @@ function Overview(props) {
       h('div', { className: 'ov-block-head' }, h(icons.BookOpen, { size: 15 }), h('h2', null, '章节')),
       chapters.length
         ? h('ul', { className: 'ov-chapters' }, chapters.map(function (doc, index) {
-          const status = metadata(doc.content, 'status') || '未开始';
+          const status = statusOf(doc);
           return h('li', { key: doc.id || doc.path },
             h('button', { type: 'button', className: 'ov-chapter', onClick: function () { openChapter(doc); } },
               h('span', { className: 'ov-chapter-no' }, String(index + 1).padStart(2, '0')),
@@ -113,7 +138,7 @@ function Overview(props) {
       recent.length
         ? h('ul', { className: 'ov-recent' }, recent.map(function (doc) {
           return h('li', { key: doc.id || doc.path },
-            h('button', { type: 'button', onClick: function () { openChapter(doc); } },
+            h('button', { type: 'button', onClick: function () { onOpenDocument(doc); } },
               h('span', { className: 'ov-recent-title' }, titleOf(doc)),
               h('span', { className: 'ov-recent-path' }, String(doc.path || '')),
             ),
