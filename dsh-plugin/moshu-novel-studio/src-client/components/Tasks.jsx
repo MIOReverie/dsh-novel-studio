@@ -4,7 +4,7 @@ const {
   Activity, BrainCircuit, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
   Command, FileText, LibraryBig, LoaderCircle, Moon, Network, Search, Settings2, X, Zap,
 } = require('../icons');
-const { getProject, request } = require('../api');
+const { getProject, request, aiReview, saveAnnotations } = require('../api');
 const { SharedStyle } = require('./SharedStyle');
 const css = require('./Tasks.css');
 
@@ -28,7 +28,7 @@ function PlusIcon() {
   return <span aria-hidden="true">＋</span>;
 }
 
-function Tasks({ project, tasks: providedTasks, dsh, onRefresh, onSaveMemory, onOpenDocument }) {
+function Tasks({ project, tasks: providedTasks = [], dsh = {}, scope, bookId, onRefresh, onSaveMemory, onOpenDocument }) {
   /* 真实模型：优先 dsh.model，其次「未知」。以前写死 deepseek-v4.1-flash。 */
   const modelLabel = String((dsh && (dsh.model || dsh.provider)) || '').trim() || '未知模型';
   const [filter, setFilter] = useState('all');
@@ -44,10 +44,10 @@ function Tasks({ project, tasks: providedTasks, dsh, onRefresh, onSaveMemory, on
   const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
-    if (selectedId && !providedTasks.some(task => task.id === selectedId)) setSelectedId((providedTasks[0] || {}).id || '');
+    if (!providedTasks.some(task => task?.id === selectedId)) setSelectedId((providedTasks[0] || {}).id || '');
   }, [providedTasks, selectedId]);
 
-  const tasks = useMemo(() => [...providedTasks].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [providedTasks]);
+  const tasks = useMemo(() => providedTasks.filter(Boolean).map((task) => ({ ...task, sources: Array.isArray(task.sources) ? task.sources : [] })).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [providedTasks]);
   const filtered = tasks.filter(task => (filter === 'all' || task.status === filter)
     && (!query.trim() || `${task.title} ${task.summary} ${task.mode}`.toLowerCase().includes(query.trim().toLowerCase())));
   const visibleTasks = showAll ? filtered : filtered.slice(0, 30);
@@ -79,18 +79,9 @@ function Tasks({ project, tasks: providedTasks, dsh, onRefresh, onSaveMemory, on
     try {
       const source = project.documents.find(doc => doc.type === 'chapter' && task.sources.includes(doc.path));
       if (!source) throw new Error('找不到原审阅章节，请回到写作页重新审阅。');
-      const result = await request('/ai/review', {
-        method: 'POST',
-        body: JSON.stringify({
-          documentPath: source.path,
-          content: source.content,
-          instruction: '重新检查剧情、逻辑、人物、设定和语言问题。',
-          context: {
-            memories: project.memories,
-            related: project.documents.filter(doc => doc.type !== 'chapter'),
-          },
-        }),
-      });
+      const result = await aiReview(source.path, undefined, '重新检查剧情、逻辑、人物、设定和语言问题。', { scope, bookId });
+      if (!Array.isArray(result?.annotations)) throw new Error('宿主未返回可用的审阅结果。');
+      if (result.annotations.length) await saveAnnotations(source.path, result.annotations, false, { scope, bookId });
       if (onRefresh) await onRefresh();
       setNotice(`DSH 审阅完成，生成 ${result.annotations.length} 条批注。请回到写作页查看。`);
     } catch (error) { setNotice(error instanceof Error ? error.message : '任务重试失败'); }
@@ -157,12 +148,12 @@ function Tasks({ project, tasks: providedTasks, dsh, onRefresh, onSaveMemory, on
         <button className={filter === 'running' ? 'active' : ''} onClick={() => setFilter('running')}>
           <span className="stat-icon running"><LoaderCircle size={19} /></span>
           <div><span>正在运行</span><strong>{running}</strong></div>
-          <small>实时追踪进度</small>
+          <small>按最近读取的记录</small>
         </button>
         <button className={filter === 'completed' ? 'active' : ''} onClick={() => setFilter('completed')}>
           <span className="stat-icon completed"><CheckCircle2 size={19} /></span>
           <div><span>已完成</span><strong>{completed}</strong></div>
-          <small>结果已保存</small>
+          <small>已结束的执行记录</small>
         </button>
         <button className={filter === 'failed' ? 'active' : ''} onClick={() => setFilter('failed')}>
           <span className="stat-icon failed"><X size={19} /></span>

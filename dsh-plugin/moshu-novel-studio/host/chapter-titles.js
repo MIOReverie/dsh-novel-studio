@@ -50,12 +50,14 @@ async function writeDoc(root, patch) {
 }
 
 export async function setTitle(root, relative, title) {
-  const titles = await readTitles(root);
-  const clean = String(title || '').trim();
-  if (clean) titles[relative] = clean;
-  else delete titles[relative];
-  await writeDoc(root, { titles });
-  return titles;
+  return jsonstore.withDocLock(root, FILE, async () => {
+    const titles = await readTitles(root);
+    const clean = String(title || '').trim();
+    if (clean) titles[relative] = clean;
+    else delete titles[relative];
+    await writeDoc(root, { titles });
+    return titles;
+  });
 }
 
 export async function removeTitle(root, relative) {
@@ -68,6 +70,10 @@ export async function removeTitle(root, relative) {
  * @param {(relative: string, body: string) => Promise<any>} rewrite 用宿主自己的 saveDocument 写回（自动备份）
  */
 export async function ensureChapterTitles(root, rewrite) {
+  return jsonstore.withDocLock(root, FILE, () => migrateChapterTitles(root, rewrite));
+}
+
+async function migrateChapterTitles(root, rewrite) {
   const marker = path.join(root, FILE);
   const titles = await readTitles(root);
   let files = [];
@@ -105,6 +111,7 @@ export async function ensureChapterTitles(root, rewrite) {
     done.push({ relative, action: 'heading-moved', heading });
   }
 
+  if (!done.length && existsSync(marker)) return { migrated: 0, done };
   await writeDoc(root, {
     titles,
     migratedAt: new Date().toISOString(),

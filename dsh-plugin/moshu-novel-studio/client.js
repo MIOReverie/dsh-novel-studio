@@ -177,7 +177,7 @@ const bookByScope = Object.create(null);
 let currentScope = '';
 
 /** 与 Host 半 `host/api.js` 的 API_VERSION 必须一致。改接口就同时改两处。 */
-const API_VERSION = 6;
+const API_VERSION = 7;
 
 /** GET /health：只有它是"任何版本的宿主都有"的接口，用来做版本握手。 */
 function getHealth() {
@@ -210,10 +210,11 @@ async function request(path, options) {
   }, init.headers || {});
   /* 作品身份：Host 用它挡住"切书后旧请求写进新书"。没有它时 Host 不做校验（向后兼容）。
      书名是中文，HTTP 头只允许 Latin-1，所以必须 URL 编码。 */
-  const bookId = getBookId();
+  const scope = typeof opts.scope === 'string' ? opts.scope : currentScope;
+  const bookId = typeof opts.bookId === 'string' ? opts.bookId : bookByScope[scope];
   if (bookId) init.headers['X-Moshu-Book'] = encodeURIComponent(bookId);
   /* 会话作用域：每个对话一个书库。没有它 = 共享库（侧边栏面板）。 */
-  if (currentScope) init.headers['X-Moshu-Scope'] = currentScope;
+  if (scope) init.headers['X-Moshu-Scope'] = scope;
   const response = await fetch(BASE + path, init);
   let data = null;
   try {
@@ -308,7 +309,7 @@ function saveDocument(path, content, expectedMtime) {
     body: JSON.stringify(body)
   });
 }
-async function aiReview(path, content, instruction) {
+async function aiReview(path, content, instruction, options) {
   const body = {
     mode: 'review',
     path: path,
@@ -320,6 +321,7 @@ async function aiReview(path, content, instruction) {
   if (sources.sources) body.sources = sources.sources;
   if (sources.context) body.context = sources.context;
   return request('/ai/review', {
+    ...options,
     method: 'POST',
     body: JSON.stringify(body)
   });
@@ -332,7 +334,7 @@ async function aiReview(path, content, instruction) {
  * @param {boolean|{replaceAll:boolean}} [replaceAll] 传 true（或 {replaceAll:true}）
  *        时整表替换，否则 Host 按 id 合并。第三个参数是本轮新增，旧的两位调用照旧可用。
  */
-function saveAnnotations(documentPath, annotations, replaceAll) {
+function saveAnnotations(documentPath, annotations, replaceAll, options) {
   const body = {
     documentPath: documentPath,
     annotations: annotations
@@ -340,6 +342,7 @@ function saveAnnotations(documentPath, annotations, replaceAll) {
   const replace = replaceAll === true || Boolean(replaceAll && typeof replaceAll === 'object' && replaceAll.replaceAll === true);
   if (replace) body.replaceAll = true;
   return request('/annotations', {
+    ...options,
     method: 'POST',
     body: JSON.stringify(body)
   });
@@ -3065,7 +3068,7 @@ const TEMPLATES = {
   world: '\n\n## 核心规则\n\n## 历史与背景\n\n## 限制与代价\n\n## 关联设定\n'
 };
 function categoryOf(document) {
-  if (document.type === 'character' || document.type === 'location' || document.type === 'world') return document.type;
+  if (document.type === 'character' || document.type === 'location' || document.type === 'faction' || document.type === 'world' && /^world\//.test(document.path)) return document.type;
   const match = document.path.toLowerCase().match(/(?:^|\/)(characters?|人物|factions?|势力|locations?|地点|world|设定)(?:\/|$)/i);
   if (!match) return null;
   return /char|人物/.test(match[1]) ? 'character' : /fact|势力/.test(match[1]) ? 'faction' : /loc|地点/.test(match[1]) ? 'location' : 'world';
@@ -3116,7 +3119,11 @@ function MarkdownPreview({
 }
 function Library({
   documents,
-  onSave
+  onSave,
+  target,
+  onDocumentCreated,
+  scope,
+  bookId
 }) {
   const entries = useMemo(() => documents.map(document => ({
     document,
@@ -3135,8 +3142,19 @@ function Library({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const titleInput = useRef(null);
-  const visible = entries.filter(item => item.category === category && `${item.document.title} ${item.document.content}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const selected = visible.find(item => item.document.id === selectedId) || visible[0] || null;
+  const visible = entries.filter(item => (query.trim() || item.category === category) && `${item.document.title} ${item.document.content}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const selected = (editing ? entries : visible).find(item => item.document.id === selectedId) || (editing ? null : visible[0]) || null;
+  useEffect(() => {
+    const found = target && documents.find(doc => doc.path === target.path);
+    const type = found && categoryOf(found);
+    if (!type) return;
+    if (editing && !window.confirm('打开其他资料会放弃当前未保存的编辑。继续吗？')) return;
+    setCategory(type);
+    setQuery('');
+    setMode('documents');
+    setSelectedId(found.id);
+    setEditing(false);
+  }, [target]);
   useEffect(() => {
     if (creating && titleInput.current) titleInput.current.focus();
   }, [creating]);
@@ -3176,6 +3194,10 @@ function Library({
     return source && source.category === 'character' && target && target.category === 'character';
   });
   function select(document) {
+    if (busy || editing && !window.confirm('放弃未保存的资料修改？')) return;
+    setMode('documents');
+    setQuery('');
+    setCategory(categoryOf(document));
     setSelectedId(document.id);
     setEditing(false);
     setError('');
@@ -3183,6 +3205,7 @@ function Library({
   }
   function beginEdit() {
     if (!selected) return;
+    setSelectedId(selected.document.id);
     setDraft(selected.document.content);
     setEditing(true);
     setError('');
@@ -3223,13 +3246,22 @@ function Library({
       const content = `# ${title}${TEMPLATES[newCategory]}`;
       /* 内容已经在 body 里了，POST 就把它写进磁盘。以前这里再调一次 onSave →
          同一个文件被写两遍；第二次失败就报「创建失败」而文件其实已经存在。 */
-      await request('/document', {
+      const saved = await request('/document', {
         method: 'POST',
+        scope,
+        bookId,
         body: JSON.stringify({
           path,
           content
         })
       });
+      if (onDocumentCreated) onDocumentCreated({
+        path,
+        content,
+        mtime: saved?.mtime
+      });
+      setEditing(false);
+      setQuery('');
       setCategory(newCategory);
       setSelectedId(path.replace(/\.md$/i, ''));
       setCreating(false);
@@ -3252,6 +3284,7 @@ function Library({
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", null, "\u4E16\u754C\u8D44\u6599\u5E93")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "primary-button",
+    disabled: editing || busy,
     onClick: () => {
       setCreating(true);
       setNewCategory(category);
@@ -3267,6 +3300,7 @@ function Library({
     size: 17
   }), /*#__PURE__*/React.createElement("input", {
     value: query,
+    disabled: editing || busy,
     onChange: event => setQuery(event.target.value),
     placeholder: "\u641C\u7D22\u540D\u79F0\u6216\u8BBE\u5B9A\u5185\u5BB9\u2026",
     "aria-label": "\u641C\u7D22\u8D44\u6599"
@@ -3288,6 +3322,7 @@ function Library({
   }), "\u8D44\u6599"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: mode === 'relationships' ? 'active' : '',
+    disabled: editing || busy,
     onClick: () => setMode('relationships')
   }, /*#__PURE__*/React.createElement(Network, {
     size: 16
@@ -3323,11 +3358,7 @@ function Library({
       className: "person-node",
       key: name,
       onClick: () => {
-        if (person) {
-          setCategory('character');
-          setMode('documents');
-          select(person);
-        }
+        if (person) select(person);
       }
     }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement(MessageSquareText, {
       size: 20
@@ -3361,10 +3392,11 @@ function Library({
       type: "button",
       className: category === item.id ? 'active' : '',
       key: item.id,
+      disabled: editing || busy,
       onClick: () => {
+        setQuery('');
         setCategory(item.id);
         setSelectedId('');
-        setEditing(false);
       }
     }, /*#__PURE__*/React.createElement(Icon, {
       size: 17
@@ -5216,10 +5248,13 @@ function MapView(props) {
     const pull = async () => {
       if (!alive || dirtyRef.current || gestureRef.current || savingRef.current) return;
       try {
-        const payload = await request('/map');
-        if (!alive || !payload) return;
+        const payload = await request('/map', {
+          scope: props.scope,
+          bookId: props.bookId
+        });
+        if (!alive || !payload || props.bookId && payload.bookId !== props.bookId) return;
         if (Array.isArray(payload.assets)) setAssets(payload.assets);
-        if (payload.map && !dirtyRef.current && !gestureRef.current) {
+        if (payload.map && !dirtyRef.current && !gestureRef.current && !savingRef.current) {
           const next = normalizeMap(payload.map);
           const before = JSON.stringify(mapRef.current);
           if (JSON.stringify(next) !== before) {
@@ -6260,8 +6295,12 @@ function MapView(props) {
         })
       });
     }).then(() => {
-      markDirty(false);
-      notify('地图已保存。');
+      if (mapRef.current === payload) {
+        markDirty(false);
+        notify('地图已保存。');
+      } else {
+        notify('地图上一版已保存，之后的编辑还没有保存。');
+      }
     }).catch(error => {
       lastSentRef.current = null;
       notify('保存失败：' + messageOf(error), 'error');
@@ -9073,7 +9112,7 @@ module.exports = {
 });
 
 __define("./components/Overview.css", function (module) {
-module.exports = "/* 总览页：只读统计，风格与其它视图一致（全用 --moshu-* / --dsw-alias-*）。 */\n\n.moshu-root.overview-page{\n  display:flex;flex-direction:column;gap:18px;\n  height:100%;min-height:0;overflow:auto;\n  padding:4px 2px 28px;color:var(--moshu-ink)}\n\n/* 统计 */\n.moshu-root .ov-stats{\n  display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px}\n.moshu-root .ov-stat{\n  display:flex;flex-direction:column;gap:2px;\n  padding:12px 14px;border-radius:11px;\n  border:1px solid var(--moshu-line);background:var(--moshu-surface)}\n.moshu-root .ov-stat span{font-size:11px;color:var(--moshu-muted)}\n.moshu-root .ov-stat strong{font-size:19px;font-weight:600;letter-spacing:-.01em}\n\n/* 进度 */\n.moshu-root .ov-progress{\n  padding:14px 16px;border-radius:11px;\n  border:1px solid var(--moshu-line);background:var(--moshu-surface)}\n.moshu-root .ov-progress-head{\n  display:flex;align-items:baseline;justify-content:space-between;\n  font-size:12px;color:var(--moshu-muted);margin-bottom:8px}\n.moshu-root .ov-progress-head b{font-size:14px;color:var(--moshu-ink)}\n.moshu-root .ov-progress-track{\n  height:6px;border-radius:999px;overflow:hidden;\n  background:color-mix(in oklab,var(--dsw-alias-label-primary) 12%,transparent)}\n.moshu-root .ov-progress-track i{\n  display:block;height:100%;border-radius:999px;\n  background:var(--dsw-alias-state-business-primary)}\n.moshu-root .ov-progress p{margin:8px 0 0;font-size:11px;color:var(--moshu-faint)}\n\n/* 区块 */\n.moshu-root .ov-block{display:flex;flex-direction:column;gap:8px}\n.moshu-root .ov-block-head{display:flex;align-items:center;gap:7px;color:var(--moshu-muted)}\n.moshu-root .ov-block-head h2{margin:0;font-size:12.5px;font-weight:600;color:var(--moshu-ink)}\n.moshu-root .ov-empty{margin:0;font-size:11.5px;color:var(--moshu-faint)}\n\n/* 章节表 */\n.moshu-root .ov-chapters{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}\n.moshu-root .ov-chapter{\n  width:100%;display:grid;grid-template-columns:34px minmax(0,1fr) auto auto;align-items:center;gap:10px;\n  padding:8px 10px;border:0;border-radius:8px;background:transparent;\n  color:inherit;text-align:left;cursor:pointer;font:inherit}\n.moshu-root .ov-chapter:hover{background:var(--moshu-hover)}\n.moshu-root .ov-chapter-no{font-family:var(--moshu-mono);font-size:10.5px;color:var(--moshu-faint)}\n.moshu-root .ov-chapter-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}\n.moshu-root .ov-chapter-words{font-family:var(--moshu-mono);font-size:10.5px;color:var(--moshu-muted)}\n.moshu-root .ov-chapter-status{\n  font-size:10px;padding:2px 7px;border-radius:999px;\n  border:1px solid var(--moshu-line);color:var(--moshu-muted)}\n.moshu-root .ov-chapter-status.is-已完成{\n  color:var(--dsw-alias-state-success-primary);\n  border-color:color-mix(in oklab,var(--dsw-alias-state-success-primary) 40%,transparent)}\n.moshu-root .ov-chapter-status.is-草稿{\n  color:var(--dsw-alias-state-business-primary);\n  border-color:color-mix(in oklab,var(--dsw-alias-state-business-primary) 40%,transparent)}\n\n/* 最近改动 */\n.moshu-root .ov-recent{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}\n.moshu-root .ov-recent button{\n  width:100%;display:flex;align-items:baseline;gap:10px;\n  padding:7px 10px;border:0;border-radius:8px;background:transparent;\n  color:inherit;text-align:left;cursor:pointer;font:inherit}\n.moshu-root .ov-recent button:hover{background:var(--moshu-hover)}\n.moshu-root .ov-recent-title{font-size:12px}\n.moshu-root .ov-recent-path{\n  margin-left:auto;font-size:10.5px;color:var(--moshu-faint);\n  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n\n@media (max-width: 720px){\n  .moshu-root .ov-chapter{grid-template-columns:28px minmax(0,1fr) auto}\n  .moshu-root .ov-chapter-words{display:none}\n}\n";
+module.exports = "/* 总览页：只读统计，风格与其它视图一致（全用 --moshu-* / --dsw-alias-*）。 */\n\n.moshu-root.overview-page{\n  display:flex;flex-direction:column;gap:18px;\n  height:100%;min-height:0;overflow:auto;\n  padding:4px 2px 28px;color:var(--moshu-ink)}\n\n/* 统计 */\n.moshu-root .ov-stats{\n  display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px}\n.moshu-root .ov-stat{\n  display:flex;flex-direction:column;gap:2px;\n  padding:12px 14px;border-radius:11px;\n  border:1px solid var(--moshu-line);background:var(--moshu-surface)}\n.moshu-root .ov-stat span{font-size:11px;color:var(--moshu-muted)}\n.moshu-root .ov-stat strong{font-size:19px;font-weight:600;letter-spacing:-.01em}\n\n/* 进度 */\n.moshu-root .ov-progress{\n  padding:14px 16px;border-radius:11px;\n  border:1px solid var(--moshu-line);background:var(--moshu-surface)}\n.moshu-root .ov-progress-head{\n  display:flex;align-items:baseline;justify-content:space-between;\n  font-size:12px;color:var(--moshu-muted);margin-bottom:8px}\n.moshu-root .ov-progress-head b{font-size:14px;color:var(--moshu-ink)}\n.moshu-root .ov-progress-track{\n  height:6px;border-radius:999px;overflow:hidden;\n  background:color-mix(in oklab,var(--dsw-alias-label-primary) 12%,transparent)}\n.moshu-root .ov-progress-track i{\n  display:block;height:100%;border-radius:999px;\n  background:var(--dsw-alias-state-business-primary)}\n.moshu-root .ov-progress p{margin:8px 0 0;font-size:11px;color:var(--moshu-faint)}\n\n/* 区块 */\n.moshu-root .ov-block{display:flex;flex-direction:column;gap:8px}\n.moshu-root .ov-block-head{display:flex;align-items:center;gap:7px;color:var(--moshu-muted)}\n.moshu-root .ov-block-head h2{margin:0;font-size:12.5px;font-weight:600;color:var(--moshu-ink)}\n.moshu-root .ov-empty{margin:0;font-size:11.5px;color:var(--moshu-faint)}\n\n/* 章节表 */\n.moshu-root .ov-chapters{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}\n.moshu-root .ov-chapter{\n  width:100%;display:grid;grid-template-columns:34px minmax(0,1fr) auto auto;align-items:center;gap:10px;\n  padding:8px 10px;border:0;border-radius:8px;background:transparent;\n  color:inherit;text-align:left;cursor:pointer;font:inherit}\n.moshu-root .ov-chapter:hover{background:var(--moshu-hover)}\n.moshu-root .ov-chapter-no{font-family:var(--moshu-mono);font-size:10.5px;color:var(--moshu-faint)}\n.moshu-root .ov-chapter-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}\n.moshu-root .ov-chapter-words{font-family:var(--moshu-mono);font-size:10.5px;color:var(--moshu-muted)}\n.moshu-root .ov-chapter-status{\n  font-size:10px;padding:2px 7px;border-radius:999px;\n  border:1px solid var(--moshu-line);color:var(--moshu-muted)}\n.moshu-root .ov-chapter-status.is-已完成{\n  color:var(--dsw-alias-state-success-primary);\n  border-color:color-mix(in oklab,var(--dsw-alias-state-success-primary) 40%,transparent)}\n.moshu-root .ov-chapter-status.is-草稿{\n  color:var(--dsw-alias-state-business-primary);\n  border-color:color-mix(in oklab,var(--dsw-alias-state-business-primary) 40%,transparent)}\n\n/* 最近改动 */\n.moshu-root .ov-recent{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}\n.moshu-root .ov-recent button{\n  width:100%;display:flex;align-items:baseline;gap:10px;\n  padding:7px 10px;border:0;border-radius:8px;background:transparent;\n  color:inherit;text-align:left;cursor:pointer;font:inherit}\n.moshu-root .ov-recent button:hover{background:var(--moshu-hover)}\n.moshu-root .ov-recent-title{font-size:12px}\n.moshu-root .ov-recent-path{\n  margin-left:auto;font-size:10.5px;color:var(--moshu-faint);\n  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n\n@media (max-width: 720px){\n  .moshu-root .ov-chapter{grid-template-columns:28px minmax(0,1fr) auto}\n  .moshu-root .ov-chapter-words{display:none}\n}\n\n/* Workflow shortcuts: keep the next action above statistics on desktop and mobile. */\n.moshu-root .ov-hero {\n  padding:clamp(14px,3vw,27px);border:1px solid var(--moshu-line);border-radius:16px;\n  background:linear-gradient(145deg,color-mix(in oklab,var(--dsw-alias-state-business-primary,var(--moshu-ink)) 10%,var(--moshu-surface)),var(--moshu-surface) 65%);\n}\n.moshu-root .ov-eyebrow {font-size:12px;color:var(--moshu-muted)}\n.moshu-root .ov-hero h2 {margin:4px 0 16px;font-size:clamp(23px,4vw,34px);line-height:1.15;overflow-wrap:anywhere}\n.moshu-root .ov-next {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:8px}\n.moshu-root .ov-next button {\n  display:grid;gap:4px;text-align:left;min-width:0;padding:10px 12px;border:1px solid var(--moshu-line);\n  border-radius:10px;color:inherit;background:var(--moshu-surface);cursor:pointer;font:inherit;\n}\n.moshu-root .ov-next button:hover {background:var(--moshu-hover)}\n.moshu-root .ov-next button:focus-visible {outline:2px solid var(--dsw-alias-state-business-primary,var(--moshu-ink));outline-offset:2px}\n.moshu-root .ov-next .ov-next-primary {\n  border-color:color-mix(in oklab,var(--dsw-alias-state-business-primary,var(--moshu-ink)) 55%,transparent);\n}\n.moshu-root .ov-next button span {font-size:11px;color:var(--moshu-muted);overflow-wrap:anywhere}\n";
 });
 
 __define("./components/Overview.jsx", function (module, exports, require) {
@@ -9096,13 +9135,16 @@ function metadata(content, key) {
   return line ? line[1].trim() : '';
 }
 
-/** 非空白字符数（和编辑器状态栏同一口径）。 */
+/** 正文字数估算：不把文件头和标题当作正文。 */
 function charsOf(content) {
-  return String(content || '').replace(/\s/g, '').length;
+  const body = String(content || '').replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trimStart().replace(/^#\s+[^\r\n]*(?:\r?\n|$)/, '');
+  return Array.from(body.replace(/\s/g, '')).length;
 }
 function Overview(props) {
   const documents = Array.isArray(props.documents) ? props.documents : [];
   const project = props.project || {};
+  const onNavigate = props.onNavigate || function () {};
+  const onOpenDocument = props.onOpenDocument || function () {};
   const onOpenChapter = typeof props.onOpenChapter === 'function' ? props.onOpenChapter : function () {};
   const chapters = documents.filter(function (doc) {
     return doc && (doc.type === 'chapter' || /^chapters\/.*\.md$/i.test(String(doc.path || '')));
@@ -9118,12 +9160,13 @@ function Overview(props) {
   const done = chapters.filter(function (doc) {
     return metadata(doc.content, 'status') === '已完成';
   }).length;
-  const writing = chapters.filter(function (doc) {
-    return metadata(doc.content, 'status') === '草稿';
-  }).length;
-  const empty = chapters.filter(function (doc) {
-    return charsOf(String(doc.content || '').replace(/^#[^\n]*\n?/, '')) < 200;
-  }).length;
+  const statusOf = doc => metadata(doc.content, 'status') === '已完成' ? '已完成' : charsOf(doc.content) ? '草稿' : '未开始';
+  const writing = chapters.filter(doc => statusOf(doc) === '草稿').length;
+  const empty = chapters.length - done - writing;
+  const chapterPaths = new Set(chapters.map(doc => doc.path));
+  const open = (project.annotations || []).filter(note => note && note.status === 'open' && chapterPaths.has(note.documentPath));
+  const reviewChapter = chapters.find(doc => open.some(note => note.documentPath === doc.path));
+  const latestChapter = [...chapters].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
   const progress = chapters.length ? Math.round(done / chapters.length * 100) : 0;
   const recent = documents.filter(function (doc) {
     return doc && doc.updatedAt;
@@ -9145,16 +9188,35 @@ function Overview(props) {
       __html: css
     }
   }), h('section', {
+    className: 'ov-hero'
+  }, h('span', {
+    className: 'ov-eyebrow'
+  }, '作者工作台'), h('h2', null, project.name || '当前作品'), h('div', {
+    className: 'ov-next'
+  }, h('button', {
+    type: 'button',
+    className: 'ov-next-primary',
+    onClick: () => latestChapter ? openChapter(latestChapter) : onNavigate('write')
+  }, h('strong', null, latestChapter ? '继续写作' : '开始第一章'), h('span', null, latestChapter ? titleOf(latestChapter) : '打开创作空间，新建章节')), h('button', {
+    type: 'button',
+    onClick: () => reviewChapter ? openChapter(reviewChapter) : onNavigate('tasks')
+  }, h('strong', null, reviewChapter ? '处理批注' : '查看审阅'), h('span', null, open.length ? open.length + ' 条未处理批注' : '查看 AI 审阅与执行记录')), h('button', {
+    type: 'button',
+    onClick: () => onNavigate('outline')
+  }, h('strong', null, '梳理故事'), h('span', null, '展开大纲和章节安排')), h('button', {
+    type: 'button',
+    onClick: () => onNavigate('library')
+  }, h('strong', null, '查找设定'), h('span', null, '人物、地点、势力与世界规则')))), h('section', {
     className: 'ov-stats'
   }, h('div', {
     className: 'ov-stat'
   }, h('span', null, '章节'), h('strong', null, chapters.length)), h('div', {
     className: 'ov-stat'
-  }, h('span', null, '字数'), h('strong', null, total.toLocaleString())), h('div', {
+  }, h('span', null, '正文字数（估算）'), h('strong', null, total.toLocaleString())), h('div', {
     className: 'ov-stat'
   }, h('span', null, '已完成'), h('strong', null, done)), h('div', {
     className: 'ov-stat'
-  }, h('span', null, '未成稿'), h('strong', null, empty)), h('div', {
+  }, h('span', null, '未开始'), h('strong', null, empty)), h('div', {
     className: 'ov-stat'
   }, h('span', null, '资料'), h('strong', null, referenceDocs.length))), h('section', {
     className: 'ov-progress'
@@ -9179,7 +9241,7 @@ function Overview(props) {
   }), h('h2', null, '章节')), chapters.length ? h('ul', {
     className: 'ov-chapters'
   }, chapters.map(function (doc, index) {
-    const status = metadata(doc.content, 'status') || '未开始';
+    const status = statusOf(doc);
     return h('li', {
       key: doc.id || doc.path
     }, h('button', {
@@ -9213,7 +9275,7 @@ function Overview(props) {
     }, h('button', {
       type: 'button',
       onClick: function () {
-        openChapter(doc);
+        onOpenDocument(doc);
       }
     }, h('span', {
       className: 'ov-recent-title'
@@ -9282,7 +9344,9 @@ const {
 } = require('../icons');
 const {
   getProject,
-  request
+  request,
+  aiReview,
+  saveAnnotations
 } = require('../api');
 const {
   SharedStyle
@@ -9333,8 +9397,10 @@ function PlusIcon() {
 }
 function Tasks({
   project,
-  tasks: providedTasks,
-  dsh,
+  tasks: providedTasks = [],
+  dsh = {},
+  scope,
+  bookId,
   onRefresh,
   onSaveMemory,
   onOpenDocument
@@ -9353,9 +9419,12 @@ function Tasks({
   const [reviewed, setReviewed] = useState({});
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
-    if (selectedId && !providedTasks.some(task => task.id === selectedId)) setSelectedId((providedTasks[0] || {}).id || '');
+    if (!providedTasks.some(task => task?.id === selectedId)) setSelectedId((providedTasks[0] || {}).id || '');
   }, [providedTasks, selectedId]);
-  const tasks = useMemo(() => [...providedTasks].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [providedTasks]);
+  const tasks = useMemo(() => providedTasks.filter(Boolean).map(task => ({
+    ...task,
+    sources: Array.isArray(task.sources) ? task.sources : []
+  })).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [providedTasks]);
   const filtered = tasks.filter(task => (filter === 'all' || task.status === filter) && (!query.trim() || `${task.title} ${task.summary} ${task.mode}`.toLowerCase().includes(query.trim().toLowerCase())));
   const visibleTasks = showAll ? filtered : filtered.slice(0, 30);
   const selected = tasks.find(task => task.id === selectedId);
@@ -9385,17 +9454,14 @@ function Tasks({
     try {
       const source = project.documents.find(doc => doc.type === 'chapter' && task.sources.includes(doc.path));
       if (!source) throw new Error('找不到原审阅章节，请回到写作页重新审阅。');
-      const result = await request('/ai/review', {
-        method: 'POST',
-        body: JSON.stringify({
-          documentPath: source.path,
-          content: source.content,
-          instruction: '重新检查剧情、逻辑、人物、设定和语言问题。',
-          context: {
-            memories: project.memories,
-            related: project.documents.filter(doc => doc.type !== 'chapter')
-          }
-        })
+      const result = await aiReview(source.path, undefined, '重新检查剧情、逻辑、人物、设定和语言问题。', {
+        scope,
+        bookId
+      });
+      if (!Array.isArray(result?.annotations)) throw new Error('宿主未返回可用的审阅结果。');
+      if (result.annotations.length) await saveAnnotations(source.path, result.annotations, false, {
+        scope,
+        bookId
       });
       if (onRefresh) await onRefresh();
       setNotice(`DSH 审阅完成，生成 ${result.annotations.length} 条批注。请回到写作页查看。`);
@@ -9497,14 +9563,14 @@ function Tasks({
     className: "stat-icon running"
   }, /*#__PURE__*/React.createElement(LoaderCircle, {
     size: 19
-  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", null, "\u6B63\u5728\u8FD0\u884C"), /*#__PURE__*/React.createElement("strong", null, running)), /*#__PURE__*/React.createElement("small", null, "\u5B9E\u65F6\u8FFD\u8E2A\u8FDB\u5EA6")), /*#__PURE__*/React.createElement("button", {
+  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", null, "\u6B63\u5728\u8FD0\u884C"), /*#__PURE__*/React.createElement("strong", null, running)), /*#__PURE__*/React.createElement("small", null, "\u6309\u6700\u8FD1\u8BFB\u53D6\u7684\u8BB0\u5F55")), /*#__PURE__*/React.createElement("button", {
     className: filter === 'completed' ? 'active' : '',
     onClick: () => setFilter('completed')
   }, /*#__PURE__*/React.createElement("span", {
     className: "stat-icon completed"
   }, /*#__PURE__*/React.createElement(CheckCircle2, {
     size: 19
-  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", null, "\u5DF2\u5B8C\u6210"), /*#__PURE__*/React.createElement("strong", null, completed)), /*#__PURE__*/React.createElement("small", null, "\u7ED3\u679C\u5DF2\u4FDD\u5B58")), /*#__PURE__*/React.createElement("button", {
+  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", null, "\u5DF2\u5B8C\u6210"), /*#__PURE__*/React.createElement("strong", null, completed)), /*#__PURE__*/React.createElement("small", null, "\u5DF2\u7ED3\u675F\u7684\u6267\u884C\u8BB0\u5F55")), /*#__PURE__*/React.createElement("button", {
     className: filter === 'failed' ? 'active' : '',
     onClick: () => setFilter('failed')
   }, /*#__PURE__*/React.createElement("span", {
@@ -9894,13 +9960,18 @@ const COL_W = 190;
 const ROW_H = 88;
 const PAD_X = 24;
 const NODE_W = 168;
-const GAP = 12;
+const EMPTY_EVENTS = [];
+let fallbackId = 0;
+function draftId() {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? 'evt-' + crypto.randomUUID() : 'evt-' + Date.now().toString(36) + '-' + (++fallbackId).toString(36);
+}
 function sortEvents(events) {
   return events.slice().sort((a, b) => {
     const an = Number(a.order);
     const bn = Number(b.order);
     if (Number.isFinite(an) && Number.isFinite(bn) && an !== bn) return an - bn;
-    return String(a.id).localeCompare(String(b.id));
+    // Stable sort preserves the on-disk order for old events and equal order values.
+    return 0;
   });
 }
 
@@ -9924,40 +9995,73 @@ function buildLanes(events) {
   return [...map.values()];
 }
 function Timeline(props) {
-  const incoming = Array.isArray(props && props.events) ? props.events : [];
+  const incoming = Array.isArray(props && props.events) ? props.events : EMPTY_EVENTS;
   const onOpenChapter = props && typeof props.onOpenChapter === 'function' ? props.onOpenChapter : null;
+  const chapters = (props.documents || []).filter(doc => doc.type === 'chapter' || /^chapters\//.test(doc.path));
   const notify = props && typeof props.onNotify === 'function' ? props.onNotify : function () {};
   const [events, setEvents] = useState(incoming);
   const [selectedId, setSelectedId] = useState('');
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [revisionReady, setRevisionReady] = useState(false);
   const [error, setError] = useState('');
+  const [conflict, setConflict] = useState(false);
   const [linkDraft, setLinkDraft] = useState({
     target: '',
     kind: 'cause'
   });
   const eventsRef = useRef(events);
-  eventsRef.current = events;
-  const loadedOnce = useRef(false);
-
-  /* 初次从接口取（作者 edits 落在 timeline.json，bootstrap 也给一份，优先接口） */
-  useEffect(function () {
-    let alive = true;
-    api.request('/timeline').then(function (payload) {
-      if (!alive || !payload || !Array.isArray(payload.events)) return;
-      loadedOnce.current = true;
-      setEvents(payload.events);
-    }).catch(function () {/* 接口不可用时用 props 里的数据 */});
-    return function () {
-      alive = false;
+  const revisionRef = useRef('');
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const versionRef = useRef(0);
+  const loadRef = useRef(null);
+  const mounted = useRef(false);
+  function replaceEvents(next, isDirty) {
+    eventsRef.current = next;
+    dirtyRef.current = isDirty;
+    setEvents(next);
+    setDirty(isDirty);
+  }
+  async function refresh(discard = false) {
+    if (savingRef.current || dirtyRef.current && !discard) return;
+    loadRef.current?.abort();
+    const ctl = new AbortController();
+    loadRef.current = ctl;
+    const version = ++versionRef.current;
+    try {
+      const payload = await api.request('/timeline', {
+        signal: ctl.signal,
+        scope: props.scope,
+        bookId: props.bookId
+      });
+      if (!mounted.current || ctl.signal.aborted || version !== versionRef.current || dirtyRef.current && !discard) return;
+      if (!payload || !Array.isArray(payload.events) || typeof payload.revision !== 'string') {
+        throw new Error('宿主未返回时间线版本，请更新插件的 Host 半后重试。');
+      }
+      if (payload.bookId !== props.bookId) throw new Error('当前作品已经切换，请重新打开时间线。');
+      revisionRef.current = payload.revision;
+      setRevisionReady(true);
+      replaceEvents(payload.events, false);
+      setError('');
+      setConflict(false);
+    } catch (reason) {
+      if (!mounted.current || ctl.signal.aborted || version !== versionRef.current) return;
+      setError(reason?.message || '读取时间线失败，请重试。');
+    }
+  }
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      loadRef.current?.abort();
     };
   }, []);
 
-  /* props 变化（AI 刚写过）且本地没改动时同步 */
-  useEffect(function () {
-    if (dirty || !loadedOnce.current) return;
-    setEvents(incoming);
-  }, [incoming, dirty]);
+  // Bootstrap 提示资料变化只触发重新读取，不直接拿旧 props 覆盖保存结果或本地草稿。
+  useEffect(() => {
+    void refresh();
+  }, [incoming]);
   const ordered = useMemo(() => sortEvents(events), [events]);
   const lanes = useMemo(() => buildLanes(ordered), [ordered]);
   const positions = useMemo(() => {
@@ -9965,7 +10069,7 @@ function Timeline(props) {
     ordered.forEach((event, index) => {
       const laneIndex = lanes.findIndex(lane => lane.id === String(event.lane || 'main'));
       pos.set(event.id, {
-        x: PAD_X + index * COL_W,
+        x: PAD_X + COL_W / 2 + index * COL_W,
         y: (laneIndex < 0 ? 0 : laneIndex) * ROW_H + ROW_H / 2
       });
     });
@@ -9994,9 +10098,11 @@ function Timeline(props) {
     return out;
   }, [ordered, positions]);
   const selected = ordered.find(event => event.id === selectedId) || null;
+  const linkedChapter = selected && (chapters.find(doc => [doc.id, doc.path].includes(selected.chapterId)) || chapters.find(doc => selected.chapterTitle && doc.title === selected.chapterTitle));
   function patch(next) {
-    setEvents(next);
-    setDirty(true);
+    if (!revisionRef.current) return;
+    versionRef.current++;
+    replaceEvents(next, true);
   }
   function updateSelected(value) {
     patch(eventsRef.current.map(event => event.id === selectedId ? {
@@ -10005,29 +10111,62 @@ function Timeline(props) {
     } : event));
   }
   async function persist() {
+    if (savingRef.current || !dirtyRef.current || !revisionRef.current || conflict) return;
+    const snapshot = eventsRef.current;
+    const revision = revisionRef.current;
+    versionRef.current++;
+    loadRef.current?.abort();
+    savingRef.current = true;
     setBusy(true);
     setError('');
     try {
       const saved = await api.request('/timeline', {
+        scope: props.scope,
+        bookId: props.bookId,
         method: 'POST',
         body: JSON.stringify({
-          events: eventsRef.current
+          events: snapshot,
+          expectedRevision: revision
         })
       });
-      if (saved && Array.isArray(saved.events)) {
-        setEvents(saved.events);
-        setDirty(false);
+      if (!mounted.current) return;
+      if (!saved || !Array.isArray(saved.events) || typeof saved.revision !== 'string') {
+        throw new Error('宿主没有返回新的时间线版本，未确认保存。');
+      }
+      revisionRef.current = saved.revision;
+      if (eventsRef.current === snapshot) {
+        replaceEvents(saved.events, false);
         notify('时间线已保存');
+      } else {
+        notify('已保存上一版，之后的编辑还没有保存。');
       }
     } catch (reason) {
-      setError(reason && reason.message ? reason.message : '保存失败');
+      if (!mounted.current) return;
+      setConflict(reason?.status === 409 && reason?.body?.conflict === 'timeline');
+      setError(reason?.message || '保存失败');
     } finally {
-      setBusy(false);
+      savingRef.current = false;
+      if (mounted.current) setBusy(false);
     }
+  }
+  function discardAndReload() {
+    if (!dirtyRef.current || window.confirm('重新加载会丢弃当前未保存的时间线草稿。确定继续？')) {
+      void refresh(true);
+    }
+  }
+  function downloadDraft() {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(eventsRef.current, null, 2)], {
+      type: 'application/json'
+    }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'moshu-timeline-draft.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
   function addEvent() {
     const current = eventsRef.current;
-    const id = 'evt-' + Date.now().toString(36);
+    const id = draftId();
     const lane = selected ? String(selected.lane || 'main') : lanes[0] ? lanes[0].id : 'main';
     const laneName = selected ? String(selected.laneName || '') : lanes[0] ? lanes[0].name : '主线';
     const next = current.concat([{
@@ -10045,7 +10184,7 @@ function Timeline(props) {
       laneName,
       thread: selected && selected.thread === 'dark' ? 'dark' : 'bright',
       links: [],
-      order: current.length
+      order: current.reduce((max, event) => Math.max(max, Number.isFinite(event.order) ? event.order : -1), -1) + 1
     }]);
     patch(next);
     setSelectedId(id);
@@ -10092,11 +10231,22 @@ function Timeline(props) {
       thread: nextThread
     } : event));
   }
+  useEffect(() => {
+    if (!dirty) return;
+    function onBeforeUnload(event) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
   useEffect(function () {
     function onKeyDown(event) {
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 's') {
         event.preventDefault();
-        void persist();
+        void persistRef.current();
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -10125,18 +10275,26 @@ function Timeline(props) {
     role: "alert"
   }, error) : null, dirty ? /*#__PURE__*/React.createElement("span", {
     className: "tl-dirty"
-  }, "\u672A\u4FDD\u5B58") : null, /*#__PURE__*/React.createElement("button", {
+  }, "\u672A\u4FDD\u5B58") : null, dirty ? /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "tl-btn",
+    onClick: downloadDraft
+  }, "\u4E0B\u8F7D\u6211\u7684\u8349\u7A3F") : null, error && (conflict || !revisionReady) ? /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "tl-btn",
+    onClick: discardAndReload
+  }, "\u91CD\u65B0\u8BFB\u53D6") : null, /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "tl-btn",
     onClick: addEvent,
-    disabled: busy
+    disabled: busy || !revisionReady
   }, /*#__PURE__*/React.createElement(Plus, {
     size: 14
   }), "\u65B0\u5EFA\u4E8B\u4EF6"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "tl-btn is-primary",
     onClick: () => void persist(),
-    disabled: busy || !dirty
+    disabled: busy || !dirty || !revisionReady || conflict
   }, /*#__PURE__*/React.createElement(Save, {
     size: 14
   }), busy ? '保存中…' : '保存'))), /*#__PURE__*/React.createElement("div", {
@@ -10150,6 +10308,7 @@ function Timeline(props) {
     key: lane.id,
     type: "button",
     className: 'tl-lane-item is-' + lane.thread,
+    disabled: !revisionReady,
     onClick: () => toggleLaneThread(lane.id),
     title: lane.thread === 'dark' ? '当前是暗线，点击改为明线' : '当前是明线，点击改为暗线'
   }, /*#__PURE__*/React.createElement("span", {
@@ -10208,7 +10367,7 @@ function Timeline(props) {
     }, (event.links || []).length) : null);
   })) : /*#__PURE__*/React.createElement("div", {
     className: "tl-empty"
-  }, /*#__PURE__*/React.createElement("p", null, "\u8FD8\u6CA1\u6709\u65F6\u95F4\u7EBF\u4E8B\u4EF6"), /*#__PURE__*/React.createElement("span", null, "\u53EF\u4EE5\u8BA9 AI \u4ECE\u6B63\u6587\u91CC\u63D0\u53D6\uFF0C\u4E5F\u53EF\u4EE5\u70B9\u53F3\u4E0A\u89D2\u300C\u65B0\u5EFA\u4E8B\u4EF6\u300D\u81EA\u5DF1\u5199\u3002"))), selected ? /*#__PURE__*/React.createElement("aside", {
+  }, /*#__PURE__*/React.createElement("p", null, "\u8FD8\u6CA1\u6709\u65F6\u95F4\u7EBF\u4E8B\u4EF6"), /*#__PURE__*/React.createElement("span", null, "\u53EF\u4EE5\u8BA9 AI \u4ECE\u6B63\u6587\u91CC\u63D0\u53D6\uFF0C\u4E5F\u53EF\u4EE5\u70B9\u53F3\u4E0A\u89D2\u300C\u65B0\u5EFA\u4E8B\u4EF6\u300D\u81EA\u5DF1\u5199\u3002"))), selected && revisionReady ? /*#__PURE__*/React.createElement("aside", {
     className: "tl-detail"
   }, /*#__PURE__*/React.createElement("header", {
     className: "tl-detail-head"
@@ -10300,7 +10459,23 @@ function Timeline(props) {
   }, Object.keys(TYPE_LABEL).map(key => /*#__PURE__*/React.createElement("option", {
     key: key,
     value: key
-  }, TYPE_LABEL[key]))))), /*#__PURE__*/React.createElement("div", {
+  }, TYPE_LABEL[key]))))), /*#__PURE__*/React.createElement("label", {
+    className: "tl-field"
+  }, "\u5173\u8054\u7AE0\u8282", /*#__PURE__*/React.createElement("select", {
+    value: linkedChapter?.id || '',
+    onChange: event => {
+      const chapter = chapters.find(doc => doc.id === event.target.value);
+      updateSelected({
+        chapterId: chapter?.id || '',
+        chapterTitle: chapter?.title || ''
+      });
+    }
+  }, /*#__PURE__*/React.createElement("option", {
+    value: ""
+  }, selected.chapterId || selected.chapterTitle ? '原章节已找不到，可重新关联' : '不关联章节'), chapters.map(doc => /*#__PURE__*/React.createElement("option", {
+    key: doc.id,
+    value: doc.id
+  }, doc.title)))), /*#__PURE__*/React.createElement("div", {
     className: "tl-links-edit"
   }, /*#__PURE__*/React.createElement("p", {
     className: "tl-links-title"
@@ -10355,10 +10530,10 @@ function Timeline(props) {
     size: 13
   }), "\u8FDE\u7EBF"))), /*#__PURE__*/React.createElement("div", {
     className: "tl-detail-foot"
-  }, selected.chapterTitle || selected.chapterId ? /*#__PURE__*/React.createElement("button", {
+  }, linkedChapter ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "tl-btn",
-    onClick: () => onOpenChapter && onOpenChapter(selected.chapterId || selected.chapterTitle)
+    onClick: () => onOpenChapter && onOpenChapter(linkedChapter.id)
   }, "\u6253\u5F00\u7AE0\u8282") : null, /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "tl-btn is-danger",
@@ -12003,6 +12178,10 @@ const {
 } = require('./components/ConflictDialog');
 const t = strings.t;
 const VIEW_ORDER = [{
+  id: 'overview',
+  label: '总览',
+  icon: 'Activity'
+}, {
   id: 'write',
   label: '创作空间',
   icon: 'PenLine'
@@ -12029,10 +12208,6 @@ const VIEW_ORDER = [{
 }, {
   id: 'tasks',
   label: '任务中心',
-  icon: 'Activity'
-}, {
-  id: 'overview',
-  label: '总览',
   icon: 'Activity'
 }, {
   id: 'settings',
@@ -12221,7 +12396,8 @@ function Page(props) {
   /* inOverlay：从全屏浮层里渲染时不再显示「全屏」按钮（避免自己套自己）。 */
   const inOverlay = Boolean(props && props.inOverlay);
   const [project, setProject] = useState(null);
-  const [view, setView] = useState('write');
+  const [view, setView] = useState('overview');
+  const [libraryTarget, setLibraryTarget] = useState(null);
   /* 专注写作：**一键**把顶栏、左侧目录、编辑区上方的栏一起收起来。
      Ctrl+Shift+F（或 Esc 退出）。 */
   const [hideTopbar, setHideTopbar] = useState(false);
@@ -13263,6 +13439,7 @@ function Page(props) {
       await reloadBooks();
     } catch (reason) {
       notify(messageOf(reason));
+      throw reason;
     }
   }, [bootstrap, notify, reloadBooks]);
 
@@ -13485,13 +13662,21 @@ function Page(props) {
     return (String(doc.title || '') + String(doc.content || '')).toLowerCase().indexOf(trimmedQuery) !== -1;
   }) : [];
   function openDocument(doc) {
-    if (doc.type === 'chapter') {
+    if (!doc) return;
+    if (isChapterDoc(doc)) {
       setChapterId(doc.id);
       setView('write');
     } else if (doc.type === 'memory') {
       setView('memory');
-    } else {
+    } else if (doc.type === 'outline') {
+      setView('outline');
+    } else if (['character', 'location', 'faction', 'world'].includes(doc.type) && /^(characters|locations|factions|world)\//.test(doc.path || '')) {
+      setLibraryTarget({
+        path: doc.path
+      });
       setView('library');
+    } else {
+      notify('该文件不在工作台的可编辑分类中。');
     }
     closeSearch();
   }
@@ -13562,13 +13747,24 @@ function Page(props) {
     }
     if (view === 'library') {
       return /*#__PURE__*/React.createElement(Component, {
+        key: scope + ':' + project.bookId,
         documents: documents,
-        onSave: save
+        onSave: save,
+        target: libraryTarget,
+        scope: scope,
+        bookId: project.bookId,
+        onDocumentCreated: function (created) {
+          if (draftBookRef.current !== project.bookId) return;
+          if (typeof created.mtime === 'number') mtimeByPath.current[created.path] = created.mtime;
+          applyDocumentContent(created.path, created.content, created.mtime);
+        }
       });
     }
     if (view === 'map') {
       return /*#__PURE__*/React.createElement(Component, {
         key: String(project.bookId || project.root || 'map'),
+        scope: scope,
+        bookId: project.bookId,
         data: project.map || {
           locations: [],
           routes: []
@@ -13582,13 +13778,15 @@ function Page(props) {
              免得本地版本和磁盘上的字段对不上。 */
           const saved = await api.request('/map', {
             method: 'POST',
+            scope,
+            bookId: project.bookId,
             body: JSON.stringify({
               map: data
             })
           });
           const next = saved && saved.map ? saved.map : data;
           setProject(function (current) {
-            return current ? Object.assign({}, current, {
+            return current && current.bookId === project.bookId ? Object.assign({}, current, {
               map: next
             }) : current;
           });
@@ -13598,11 +13796,13 @@ function Page(props) {
     }
     if (view === 'timeline') {
       return /*#__PURE__*/React.createElement(Component, {
+        key: scope + ':' + project.bookId,
+        bookId: project.bookId,
+        scope: scope,
         documents: documents,
-        events: project.timeline || [],
-        onOpenChapter: function (chapter) {
-          if (chapter && chapter.id) openChapter(chapter.id);
-        }
+        events: project.timeline,
+        onNotify: notify,
+        onOpenChapter: openChapter
       });
     }
     if (view === 'memory') {
@@ -13641,7 +13841,9 @@ function Page(props) {
       return /*#__PURE__*/React.createElement(Component, {
         project: project,
         documents: documents,
-        onOpenChapter: openChapter
+        onOpenChapter: openChapter,
+        onOpenDocument: openDocument,
+        onNavigate: setView
       });
     }
     if (view === 'settings') {
@@ -13657,6 +13859,12 @@ function Page(props) {
     return /*#__PURE__*/React.createElement(Component, {
       project: project,
       tasks: project.tasks || [],
+      scope: scope,
+      bookId: project.bookId,
+      key: scope + ':' + project.bookId,
+      onOpenDocument: function (path) {
+        openDocument(documents.find(doc => doc.path === path));
+      },
       dsh: project.dsh,
       onRefresh: handleProjectRefresh
     });

@@ -54,8 +54,10 @@ Express/Vite sidecar, no token pasting.
 `client.js` is committed, so **no build step is needed**. To rebuild from source:
 
 ```bash
-npm install          # only @babel/core and preset-react
+npm ci               # only @babel/core and preset-react
 npm run build:plugin # regenerates dsh-plugin/moshu-novel-studio/client.js
+npm run check:plugin
+npm test             # chapter, trash, timeline, and local HTTP regression tests
 ```
 
 ## Features
@@ -86,3 +88,9 @@ npm run build:plugin # regenerates dsh-plugin/moshu-novel-studio/client.js
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Save conflicts and recovery
+
+Chapter annotations follow renames and reordering. The trash tracks each deletion separately, so restoring one chapter brings back its own annotation statuses without overwriting an existing chapter. Old trash entries still restore the Markdown; the plugin does not guess which old annotations belong to them.
+
+A timeline save checks the revision opened by the editor. If another window or the AI saved first, download the draft JSON before reloading. These safeguards coordinate writes within one Host process, not writes from external editors. After updating, restart DSH and refresh the page so both halves use API v7.

@@ -34,6 +34,7 @@ const { ConflictDialog } = require('./components/ConflictDialog');
 const t = strings.t;
 
 const VIEW_ORDER = [
+  { id: 'overview', label: '总览', icon: 'Activity' },
   { id: 'write', label: '创作空间', icon: 'PenLine' },
   { id: 'outline', label: '故事大纲', icon: 'Network' },
   { id: 'library', label: '世界资料', icon: 'LibraryBig' },
@@ -41,7 +42,6 @@ const VIEW_ORDER = [
   { id: 'timeline', label: '时间线', icon: 'Route' },
   { id: 'memory', label: 'AI 记忆', icon: 'BrainCircuit' },
   { id: 'tasks', label: '任务中心', icon: 'Activity' },
-  { id: 'overview', label: '总览', icon: 'Activity' },
   { id: 'settings', label: '设置', icon: 'Settings2' }
 ];
 
@@ -205,7 +205,8 @@ function Page(props) {
   /* inOverlay：从全屏浮层里渲染时不再显示「全屏」按钮（避免自己套自己）。 */
   const inOverlay = Boolean(props && props.inOverlay);
   const [project, setProject] = useState(null);
-  const [view, setView] = useState('write');
+  const [view, setView] = useState('overview');
+  const [libraryTarget, setLibraryTarget] = useState(null);
   /* 专注写作：**一键**把顶栏、左侧目录、编辑区上方的栏一起收起来。
      Ctrl+Shift+F（或 Esc 退出）。 */
   const [hideTopbar, setHideTopbar] = useState(false);
@@ -1144,6 +1145,7 @@ function Page(props) {
       await reloadBooks();
     } catch (reason) {
       notify(messageOf(reason));
+      throw reason;
     }
   }, [bootstrap, notify, reloadBooks]);
 
@@ -1326,13 +1328,19 @@ function Page(props) {
     : [];
 
   function openDocument(doc) {
-    if (doc.type === 'chapter') {
+    if (!doc) return;
+    if (isChapterDoc(doc)) {
       setChapterId(doc.id);
       setView('write');
     } else if (doc.type === 'memory') {
       setView('memory');
-    } else {
+    } else if (doc.type === 'outline') {
+      setView('outline');
+    } else if (['character', 'location', 'faction', 'world'].includes(doc.type) && /^(characters|locations|factions|world)\//.test(doc.path || '')) {
+      setLibraryTarget({ path: doc.path });
       setView('library');
+    } else {
+      notify('该文件不在工作台的可编辑分类中。');
     }
     closeSearch();
   }
@@ -1399,20 +1407,30 @@ function Page(props) {
       return <Component documents={documents} onSave={save} onOpenChapter={openChapter} onDocumentsChanged={handleDocumentsChanged} />;
     }
     if (view === 'library') {
-      return <Component documents={documents} onSave={save} />;
+      return <Component key={scope + ':' + project.bookId}
+        documents={documents} onSave={save} target={libraryTarget}
+        scope={scope} bookId={project.bookId}
+        onDocumentCreated={function (created) {
+          if (draftBookRef.current !== project.bookId) return;
+          if (typeof created.mtime === 'number') mtimeByPath.current[created.path] = created.mtime;
+          applyDocumentContent(created.path, created.content, created.mtime);
+        }}
+      />;
     }
     if (view === 'map') {
       return (
         <Component
           key={String(project.bookId || project.root || 'map')}
+          scope={scope}
+          bookId={project.bookId}
           data={project.map || { locations: [], routes: [] }}
           initialData={project.map || { locations: [], routes: [] }}
           onSave={async function (data) {
             /* 后端会把地图归一化后回传（补 id、校验坐标），以返回值为准写回 project，
                免得本地版本和磁盘上的字段对不上。 */
-            const saved = await api.request('/map', { method: 'POST', body: JSON.stringify({ map: data }) });
+            const saved = await api.request('/map', { method: 'POST', scope, bookId: project.bookId, body: JSON.stringify({ map: data }) });
             const next = saved && saved.map ? saved.map : data;
-            setProject(function (current) { return current ? Object.assign({}, current, { map: next }) : current; });
+            setProject(function (current) { return current && current.bookId === project.bookId ? Object.assign({}, current, { map: next }) : current; });
             notify('地图已保存');
           }}
         />
@@ -1421,11 +1439,13 @@ function Page(props) {
     if (view === 'timeline') {
       return (
         <Component
+          key={scope + ':' + project.bookId}
+          bookId={project.bookId}
+          scope={scope}
           documents={documents}
-          events={project.timeline || []}
-          onOpenChapter={function (chapter) {
-            if (chapter && chapter.id) openChapter(chapter.id);
-          }}
+          events={project.timeline}
+          onNotify={notify}
+          onOpenChapter={openChapter}
         />
       );
     }
@@ -1453,6 +1473,8 @@ function Page(props) {
           project={project}
           documents={documents}
           onOpenChapter={openChapter}
+          onOpenDocument={openDocument}
+          onNavigate={setView}
         />
       );
     }
@@ -1472,6 +1494,10 @@ function Page(props) {
       <Component
         project={project}
         tasks={project.tasks || []}
+        scope={scope}
+        bookId={project.bookId}
+        key={scope + ':' + project.bookId}
+        onOpenDocument={function (path) { openDocument(documents.find((doc) => doc.path === path)); }}
         dsh={project.dsh}
         onRefresh={handleProjectRefresh}
       />

@@ -49,7 +49,7 @@
 客户端产物 `client.js` 已随仓库提交，**不需要先构建**。想自己改源码再构建：
 
 ```bash
-npm install          # 只装 @babel/core 与 preset-react
+npm ci               # 只装 @babel/core 与 preset-react
 npm run build:plugin # 重新生成 dsh-plugin/moshu-novel-studio/client.js
 ```
 
@@ -79,6 +79,7 @@ legacy-web/                 旧的独立 Web 应用（Vite + Express），已停
 ```bash
 npm run build:plugin     # 改完 src-client 后重建 client.js
 npm run check:plugin     # 产物语法检查
+npm test                 # 章节、回收站、时间线与本机 HTTP 回归测试
 ```
 
 - **只改前端**：`npm run build:plugin` → 刷新 DSH 页面。
@@ -109,12 +110,12 @@ npm run check:plugin     # 产物语法检查
 - 数据目录可在「设置 → 数据」里改（默认 `~/.dsh-moshu`，与 DSH 的工作区无关时用它兜底）。
 - 每次保存前备份到 `.backups/<相对路径>/`，可在编辑器「历史」里恢复。
 - 保存带乐观锁：磁盘被别人改过会弹冲突面板，不会静默覆盖。
-- 所有写请求带作品身份（`X-Moshu-Host: bookId`），切书瞬间的旧请求不会写进新书。
+- 所有写请求带作品身份（`X-Moshu-Book: bookId`），切书瞬间的旧请求不会写进新书。
 - `/api/moshu/*` 只接受本机回环来源，拒绝跨站。
 
 ## 验证
 
-插件里有三份可复用的验收脚本思路：Host 用「假 ctx + 真 http server」，Client 用「Babel + 自写 CJS loader + 迷你 hooks 运行时」离屏渲染。历史审计报告见 `dsh-plugin/审计报告-2026-10-30.md`。
+`npm test` 使用临时作品目录和本机 HTTP 服务，不需要真实模型，也不会读取用户书稿。与真实 DSH 的安装联调和验收步骤见 [工作台验收指南](WORKFLOW.md)。
 
 ## 数据隔离
 
@@ -126,3 +127,9 @@ npm run check:plugin     # 产物语法检查
   会话书架为空时会列出共享库的书，可一键**复制**进来（原件保留）。
 - **新建作品默认是空的**：只有 `project.md` + 空地图 + 空的批注/任务/记忆。
   想看示例要显式传 `sample: true`。
+
+### 保存冲突与回收恢复
+
+- 章节改名或换位时，自定义标题和现有批注随章节走；回收站按删除记录区分同名章节，恢复时保留那次删除前的批注状态。同名文档已存在时不会覆盖。旧版回收条目仍可恢复正文，但不会猜测旧批注属于哪一次删除。
+- 时间线会检查保存前读取的版本。遇到其他窗口或 AI 更新时，可先下载自己的 JSON 草稿，再重新读取磁盘版本。此保护仅适用于插件内同一 Host 进程，不代替备份，也不阻止外部编辑器直接改磁盘文件。
+- 更新后需重启 DSH 并刷新页面，确保 Host 与客户端均使用 API v7。

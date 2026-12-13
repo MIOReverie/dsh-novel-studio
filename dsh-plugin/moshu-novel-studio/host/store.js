@@ -726,8 +726,7 @@ export async function pruneBackups(root, relative, keep) {
 export async function restoreBackup(root, relative, id, keep = 0) {
   /* 与 saveDocument 共用同一把路径锁：否则「恢复」和「自动保存」会交错，
      恢复被后到的保存覆盖（或反之），而两边都报成功。 */
-  const key = lockKeyOf(root, relative);
-  return withPathLock(key, () => restoreBackupUnlocked(root, relative, id, keep));
+  return withDocumentWriteLock(root, () => restoreBackupUnlocked(root, relative, id, keep));
 }
 
 async function restoreBackupUnlocked(root, relative, id, keep = 0) {
@@ -759,23 +758,16 @@ async function restoreBackupUnlocked(root, relative, id, keep = 0) {
  * @returns {Promise<{path:string, updatedAt:string, mtime:number, backup?:string}>}
  */
 /**
- * 路径锁的键：**必须**用归一化后的相对路径。
- * 以前直接用请求里的原始字符串，于是 `chapters/x.md` 与 `./chapters/x.md`
- * 各拿一把锁、同时通过乐观锁校验，后写覆盖先写。
+ * 同一本书的 Markdown 写入及重命名、移动、回收、恢复交给同一个队列。
+ * 一次移动会换多个路径；锁住整本书比在不同入口重复拼路径锁更可靠。
+ * 不同作品仍可并发。锁只保证本插件当前进程内的操作顺序。
  */
-function lockKeyOf(root, relative) {
-  let normalized = String(relative);
-  try {
-    normalized = resolveMarkdown(root, relative).relative;
-  } catch {
-    /* 非法路径交给后面的校验去报错，这里只要一个稳定的键 */
-  }
-  return `${path.resolve(root)}|${normalized}`;
+export function withDocumentWriteLock(root, task) {
+  return withPathLock(`markdown-book:${path.resolve(root)}`, task);
 }
 
 export async function saveDocument(root, relative, content, options = false) {
-  /* 同一路径串行：并发保存不再互相"通过校验然后互相覆盖"。 */
-  return withPathLock(lockKeyOf(root, relative), () => saveDocumentUnlocked(root, relative, content, options));
+  return withDocumentWriteLock(root, () => saveDocumentUnlocked(root, relative, content, options));
 }
 
 async function saveDocumentUnlocked(root, relative, content, options = false) {
@@ -919,7 +911,8 @@ export async function bootstrap(root, dsh) {
   /* 章节标题迁出正文（一次性；旧书第一次打开时跑） */
   try {
     const titles = await import('./chapter-titles.js');
-    await titles.ensureChapterTitles(root, (relative, body) => saveDocument(root, relative, body, {}));
+    await withDocumentWriteLock(root, () =>
+      titles.ensureChapterTitles(root, (relative, body) => saveDocumentUnlocked(root, relative, body, {})));
   } catch { /* 迁移失败不影响打开 */ }
   /* 老数据搬到 <工作区>/.moshu/novels（只跑一次；失败也不影响打开书） */
   await ensureNovelsMigrated().catch(() => null);

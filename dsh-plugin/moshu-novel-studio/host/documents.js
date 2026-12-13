@@ -12,7 +12,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { HttpError } from './errors.js';
 import * as store from './store.js';
-import { readArray, withPathLock, writeArray } from './jsonstore.js';
+import { readArray, readObject, withDocLock, writeArray, writeObject } from './jsonstore.js';
 
 async function exists(file) {
   try {
@@ -48,13 +48,12 @@ export async function renameDocument(body) {
  * @param {string} rawTo 新相对路径
  */
 export async function renameIn(novelDir, rawFrom, rawTo) {
-  const from = store.resolveMarkdown(novelDir, rawFrom).relative;
-  const to = store.resolveMarkdown(novelDir, rawTo).relative;
-  if (from === to) return { ok: true, path: to };
-  /* 两把锁都要拿：只锁 from 的话，飞行中的保存会把 from 重新创建出来，
-     改名后于是同时存在「新名 + 旧名」两份章节。 */
-  return withPathLock(`doc:${novelDir}|${from}`, () =>
-    withPathLock(`doc:${novelDir}|${to}`, () => renameDocumentUnlocked(novelDir, from, to)));
+  return store.withDocumentWriteLock(novelDir, () => {
+    const from = store.resolveMarkdown(novelDir, rawFrom).relative;
+    const to = store.resolveMarkdown(novelDir, rawTo).relative;
+    if (from === to) return { ok: true, path: to };
+    return renameDocumentUnlocked(novelDir, from, to);
+  });
 }
 
 async function renameDocumentUnlocked(novelDir, from, to) {
@@ -65,9 +64,9 @@ async function renameDocumentUnlocked(novelDir, from, to) {
 
   await store.snapshotBackup(novelDir, from);
   await fs.mkdir(path.dirname(targetFile), { recursive: true });
-  await store.renameWithRetry(fromFile, targetFile);
-  const migrated = await migrateAnnotations(novelDir, from, to);
-  return { ok: true, path: to, annotations: migrated.changed };
+  const annotations = await renameWithAnnotations(novelDir, [[fromFile, targetFile]], [[from, to]], (item) =>
+    item.documentPath === from && !item.moshuTrashId ? { ...item, documentPath: to } : item);
+  return { ok: true, path: to, annotations };
 }
 
 /** 删除文档：移进 `<作品>/.trash/<时间戳>/<原相对路径>`。 */
@@ -78,21 +77,26 @@ export async function deleteDocument(body) {
 
 /** 按**作品根**删除（移进 `.trash/<时间戳>/<原相对路径>`）。 */
 export async function deleteIn(novelDir, rawPath) {
-  const { relative } = store.resolveMarkdown(novelDir, rawPath);
-  return withPathLock(`doc:${novelDir}|${relative}`, () => deleteDocumentUnlocked(novelDir, relative));
+  return store.withDocumentWriteLock(novelDir, () => {
+    const { relative } = store.resolveMarkdown(novelDir, rawPath);
+    return deleteDocumentUnlocked(novelDir, relative);
+  });
 }
 
 async function deleteDocumentUnlocked(novelDir, relative) {
   const file = fileAt(novelDir, relative);
   if (!(await exists(file))) throw new HttpError(404, '要删除的文档不存在。');
 
-  const folder = stamp();
-  const trashedRelative = path.posix.join('.trash', folder, relative);
+  const folder = `${stamp()}-${randomUUID()}`;
+  const trashId = path.posix.join(folder, relative);
+  const trashedRelative = path.posix.join('.trash', trashId);
   const target = fileAt(novelDir, trashedRelative);
   await fs.mkdir(path.dirname(target), { recursive: true });
-  await store.renameWithRetry(file, target);
-  const migrated = await migrateAnnotations(novelDir, relative, null);
-  return { ok: true, path: trashedRelative, annotations: migrated.changed };
+  const annotations = await renameWithAnnotations(novelDir, [[file, target]], [[relative, trashedRelative]], (item) =>
+    item.documentPath === relative && !item.moshuTrashId
+      ? { ...item, status: 'stale', moshuTrashId: trashId, moshuTrashStatus: item.status || 'open' }
+      : item);
+  return { ok: true, path: trashedRelative, annotations };
 }
 
 /**
@@ -114,13 +118,15 @@ async function chapterFiles(novelDir) {
   const directory = path.join(novelDir, 'chapters');
   let names = [];
   try {
-    names = await fs.readdir(directory);
+    names = await fs.readdir(directory, { withFileTypes: true });
   } catch (error) {
     if (error?.code === 'ENOENT') return [];
     throw error;
   }
   const chapters = [];
-  for (const name of names) {
+  for (const entry of names) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
     const matched = CHAPTER_NAME.exec(name);
     if (!matched) continue;
     chapters.push({
@@ -152,6 +158,10 @@ export async function moveDocument(body) {
 
 /** 按**作品根**上移/下移一章（交换序号前缀，正文一个字节不动）。 */
 export async function moveIn(novelDir, rawPath, rawDirection) {
+  return store.withDocumentWriteLock(novelDir, () => moveDocumentUnlocked(novelDir, rawPath, rawDirection));
+}
+
+async function moveDocumentUnlocked(novelDir, rawPath, rawDirection) {
   const { relative } = store.resolveMarkdown(novelDir, rawPath);
   const parts = relative.split('/');
   const matched = parts.length === 2 && parts[0] === 'chapters' ? CHAPTER_NAME.exec(parts[1]) : null;
@@ -195,19 +205,14 @@ export async function moveIn(novelDir, rawPath, rawDirection) {
     ? [[currentFile, tempFile], [neighborFile, targetNeighborFile], [tempFile, targetCurrentFile]]
     : [[currentFile, targetCurrentFile], [neighborFile, targetNeighborFile]];
 
-  const pending = steps.filter(([from, to]) => from !== to);
-  const done = [];
-  try {
-    for (const [from, to] of pending) {
-      await store.renameWithRetry(from, to);
-      done.push([from, to]);
-    }
-  } catch (error) {
-    for (const [from, to] of done.reverse()) {
-      await store.renameWithRetry(to, from).catch(() => {});
-    }
-    throw error;
-  }
+  const paths = new Map([
+    [`chapters/${current.name}`, `chapters/${targetCurrent}`],
+    [`chapters/${neighbor.name}`, `chapters/${targetNeighbor}`],
+  ]);
+  await renameWithAnnotations(novelDir, steps, [...paths], (item) => {
+    const nextPath = paths.get(item.documentPath);
+    return nextPath && !item.moshuTrashId ? { ...item, documentPath: nextPath } : item;
+  });
 
   const after = await chapterFiles(novelDir);
   const wanted = new Set([targetCurrent, targetNeighbor]);
@@ -256,12 +261,13 @@ async function walkTrash(directory, stamp, prefix = '') {
       found.push(...await walkTrash(full, stamp, relative));
       continue;
     }
-    if (!/\.md$/i.test(entry.name)) continue;
-    const stat = await fs.stat(full).catch(() => null);
+    if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
+    const stat = await fs.lstat(full).catch(() => null);
+    if (!stat?.isFile()) continue;
     found.push({
       id: `${stamp}/${relative}`,
       path: relative,
-      trashedAt: stamp,
+      trashedAt: stamp.replace(/Z-[0-9a-f-]{36}$/i, 'Z'),
       bytes: stat ? stat.size : 0,
     });
   }
@@ -277,46 +283,87 @@ export async function restoreDocumentFromTrash(body) {
   }
   const [stamp, ...rest] = id.split('/');
   if (!stamp || !rest.length) throw new HttpError(400, '回收站条目无效。');
-  const source = path.join(novelDir, '.trash', stamp, ...rest);
-  const { resolved, relative } = store.resolveMarkdown(novelDir, rest.join('/'));
-  if (!(await exists(source))) throw new HttpError(404, '回收站里没有这一条。');
-  return withPathLock(`doc:${novelDir}|${relative}`, async () => {
+  return restoreTrashIn(novelDir, stamp, rest.join('/'));
+}
+
+/** Restore a specific entry (not whichever note happens to share its original file name). */
+export async function restoreTrashIn(novelDir, stamp, rawRelative) {
+  if (typeof stamp !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-[0-9a-f-]{36})?$/i.test(stamp)) {
+    throw new HttpError(400, '回收站条目无效。');
+  }
+  return store.withDocumentWriteLock(novelDir, async () => {
+    const { resolved, relative } = store.resolveMarkdown(novelDir, rawRelative);
+    const trashRoot = path.join(novelDir, '.trash', stamp);
+    const source = store.resolveMarkdown(trashRoot, relative).resolved;
+    const sourceStat = await fs.lstat(source).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!sourceStat?.isFile()) throw new HttpError(404, '回收站里没有这一条。');
     if (await exists(resolved)) {
       throw new HttpError(409, `「${relative}」已经有同名文档了，请先改名或删除它再恢复。`);
     }
     await fs.mkdir(path.dirname(resolved), { recursive: true });
-    await store.renameWithRetry(source, resolved);
-    const migrated = await migrateAnnotations(novelDir, relative, relative);
-    return { ok: true, path: relative, annotations: migrated.changed };
+    const trashId = path.posix.join(stamp, relative);
+    const annotations = await renameWithAnnotations(novelDir, [[source, resolved]], [[path.posix.join('.trash', trashId), relative]], (item) => {
+      if (item.moshuTrashId !== trashId) return item;
+      const { moshuTrashId, moshuTrashStatus, ...rest } = item;
+      return { ...rest, status: moshuTrashStatus || 'stale' };
+    });
+    return { ok: true, path: relative, annotations };
   });
 }
 
 /**
- * 把批注的 `documentPath` 跟着文档走。
- *
- * 以前改名/删除只动文件：批注仍锚在旧路径上 → 变成孤儿（界面看不到），
- * 而如果之后又建了同名文档，旧批注会「复活」并锚到新正文上，`start/end` 全错。
- *
- * @param {string} novelDir 作品目录
- * @param {string} from 旧相对路径
- * @param {string|null} to 新相对路径；null 表示文档被删（批注标记 stale，等恢复时再绑回）
+ * Hold the annotation lock over a document operation and its batch rewrite.
+ * Roll back completed file renames on an error, in reverse order. This protects
+ * normal in-process failures; no cross-process or crash transaction is claimed.
  */
-async function migrateAnnotations(novelDir, from, to) {
-  try {
+async function renameWithAnnotations(novelDir, steps, paths, apply) {
+  return withDocLock(novelDir, 'annotations.json', () => withDocLock(novelDir, 'chapters.json', async () => {
+    const titlesDoc = await readObject(novelDir, 'chapters.json', {});
+    const titles = { ...titlesDoc.titles };
+    const newTitles = { ...titles };
+    for (const [from] of paths) delete newTitles[from];
+    for (const [from, to] of paths) {
+      if (typeof titles[from] === 'string') newTitles[to] = titles[from];
+      else delete newTitles[to];
+    }
+    const titlesChanged = paths.some(([from, to]) => titles[from] !== newTitles[from] || titles[to] !== newTitles[to]);
     const list = await readArray(novelDir, 'annotations.json', []);
-    if (!Array.isArray(list) || !list.length) return { changed: 0 };
     let changed = 0;
     const next = list.map((item) => {
-      if (!item || item.documentPath !== from) return item;
-      changed += 1;
-      if (to) return { ...item, documentPath: to, status: item.status === 'stale' ? 'open' : item.status };
-      /* 文档进了回收站：标 stale 而不是删除，恢复同名文档时还能绑回来。 */
-      return item.status === 'stale' ? item : { ...item, status: 'stale' };
+      if (!item || typeof item !== 'object') return item;
+      const newItem = apply(item);
+      if (newItem !== item) changed++;
+      return newItem;
     });
-    if (changed) await writeArray(novelDir, 'annotations.json', next);
-    return { changed };
-  } catch (error) {
-    /* 批注迁移失败不能挡住改名/删除本身：先保证文件操作成功，再记一条。 */
-    return { changed: 0, error: error instanceof Error ? error.message : String(error) };
-  }
+    const done = [];
+    let titlesWritten = false;
+    try {
+      for (const [from, to] of steps) {
+        if (from === to) continue;
+        await store.renameWithRetry(from, to);
+        done.push([from, to]);
+      }
+      if (titlesChanged) {
+        await writeObject(novelDir, 'chapters.json', { ...titlesDoc, titles: newTitles });
+        titlesWritten = true;
+      }
+      if (changed) await writeArray(novelDir, 'annotations.json', next);
+      return changed;
+    } catch (error) {
+      const failures = [];
+      if (titlesWritten) {
+        try { await writeObject(novelDir, 'chapters.json', titlesDoc); }
+        catch (rollbackError) { failures.push(rollbackError); }
+      }
+      for (const [from, to] of done.reverse()) {
+        try { await store.renameWithRetry(to, from); }
+        catch (rollbackError) { failures.push(rollbackError); }
+      }
+      if (failures.length) throw new AggregateError([error, ...failures], '文档操作失败且未能完全回滚，请检查作品目录与备份。');
+      throw error;
+    }
+  }));
 }
